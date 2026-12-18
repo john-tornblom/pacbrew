@@ -1,0 +1,56 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-ffmpeg
+pkgver=9.1
+pkgrel=5
+pkgdesc='Complete solution to record, convert and stream audio and video'
+arch=('ps4' 'ps5')
+url='https://ffmpeg.org'
+license=('LGPL' 'GPL')
+options=(!strip !libtool staticlibs)
+source=("https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n$pkgver.tar.gz"
+	"videodec2.patch")
+sha256sums=('0ac7c9b9806b58eda00a528dcba316a2f33d291d949438900efa811d04b051bd'
+	    '81cb32c170977ad59bd6770ebf6f11a3e5051a4d30296d78b430597cb3979b90')
+groups=("${CARCH}-homebrew-dev")
+depends=("${CARCH}-homebrew-zlib" "${CARCH}-homebrew-openssl" "${CARCH}-homebrew-freetype"
+	 "${CARCH}-homebrew-libfribidi" "${CARCH}-homebrew-harfbuzz" "${CARCH}-homebrew-libass"
+	 "${CARCH}-homebrew-dav1d"
+	 "${CARCH}-homebrew-bzip2" "${CARCH}-homebrew-curl" "${CARCH}-homebrew-libiconv" "${CARCH}-homebrew-xz")
+makedepends=("${CARCH}-homebrew-sdk" "${CARCH}-homebrew-mesa" "${CARCH}-homebrew-vulkan-headers")
+
+prepare() {
+    cd FFmpeg-n$pkgver
+    # Hardware decoding with libSceVideodec2 (h264_videodec2, hevc_videodec2)
+    patch -Np1 -i "${srcdir}/videodec2.patch"
+}
+
+build() {
+    source "${TOOLCHAIN}"
+    cd FFmpeg-n$pkgver
+
+    ./configure \
+	--prefix="${PREFIX}" --enable-cross-compile \
+	--cross-prefix="${CROSS_PREFIX}" \
+	--enable-static --disable-shared \
+	--arch=x86_64 --target-os=freebsd \
+	--enable-openssl --enable-version3 \
+	--enable-libfreetype --enable-libfribidi --enable-libharfbuzz \
+	--enable-gpl \
+	--disable-debug --disable-doc --disable-programs \
+	--enable-libass \
+	--enable-libdav1d \
+	--enable-videodec2 \
+	--enable-vulkan \
+	--cc="${CC}" --cxx="${CXX}" --nm="${NM}" --strip="${STRIP}" \
+	--ar="${AR}" --ranlib="${RANLIB}" --pkg-config="${PKG_CONFIG}"
+    ${MAKE}
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd FFmpeg-n$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install
+}

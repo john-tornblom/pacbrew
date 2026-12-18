@@ -1,0 +1,31 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-openssl
+pkgver=3.5.10
+pkgrel=1
+pkgdesc='The Open Source toolkit for Secure Sockets Layer and Transport Layer Security'
+url='https://www.openssl.org'
+license=('Apache-2.0')
+arch=('ps4' 'ps5')
+options=(!strip !libtool staticlibs)
+source=("https://github.com/openssl/openssl/releases/download/openssl-${pkgver}/openssl-${pkgver}.tar.gz")
+sha256sums=('809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03')
+
+groups=("${CARCH}-homebrew-dev")
+makedepends=("${CARCH}-homebrew-sdk")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd openssl-$pkgver
+
+    ./Configure BSD-x86_64 no-tests no-apps no-shared no-module --prefix="${PREFIX}"
+    ${MAKE} build_sw
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd openssl-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install_sw DESTDIR=$DESTDIR
+}

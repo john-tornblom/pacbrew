@@ -1,0 +1,32 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-libmicrohttpd
+pkgver=1.0.1
+pkgrel=1
+pkgdesc='a small C library that is supposed to make it easy to run an HTTP server as part of another application.'
+arch=('ps4' 'ps5')
+url='https://www.gnu.org/software/libmicrohttpd/'
+license=('LGPL')
+source=("https://ftp.gnu.org/gnu/libmicrohttpd/libmicrohttpd-$pkgver.tar.gz")
+sha256sums=('a89e09fc9b4de34dde19f4fcb4faaa1ce10299b9908db1132bbfa1de47882b94')
+options=(!strip !libtool staticlibs)
+makedepends=("${CARCH}-homebrew-sdk")
+groups=("${CARCH}-homebrew-dev")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd libmicrohttpd-${pkgver}
+
+    ./configure --prefix="${PREFIX}" --host=x86_64-pc-freebsd \
+		--enable-static --disable-shared --disable-doc \
+		--disable-curl --disable-examples
+    ${MAKE}
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd libmicrohttpd-${pkgver}
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install
+}

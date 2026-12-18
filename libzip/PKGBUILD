@@ -1,0 +1,45 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-libzip
+pkgver=1.12.1
+pkgrel=2
+pkgdesc="C library for reading, creating, and modifying zip archives"
+url="https://libzip.org"
+license=('BSD')
+arch=('ps4' 'ps5')
+options=(!strip !libtool staticlibs)
+source=("https://github.com/nih-at/libzip/releases/download/v${pkgver}/libzip-${pkgver}.tar.xz")
+sha256sums=('c40062022a1963c80573d48f6070792297cecd7c6bffe3aefcac0d8b9bee8913')
+
+groups=("${CARCH}-homebrew-dev")
+makedepends=("${CARCH}-homebrew-sdk")
+depends=("${CARCH}-homebrew-zlib" "${CARCH}-homebrew-bzip2" "${CARCH}-homebrew-zstd"
+	 "${CARCH}-homebrew-xz" "${CARCH}-homebrew-openssl")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd libzip-$pkgver
+
+    ${CMAKE} -DCMAKE_BUILD_TYPE=Release \
+	     -DHAVE_MEMCPY_S=NO \
+	     -DHAVE_STRNCPY_S=NO \
+	     -DHAVE_STRERRORLEN_S=NO \
+	     -DHAVE_STRERROR_S=NO \
+	     -DHAVE_FTS_OPEN=NO \
+	     -DBUILD_TOOLS=OFF \
+	     -DBUILD_REGRESS=OFF \
+	     -DBUILD_OSSFUZZ=OFF \
+	     -DBUILD_EXAMPLES=OFF \
+	     -DBUILD_DOC=OFF \
+	     -B build \
+             -S .
+    ${MAKE} -C build
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd libzip-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} -C build install
+}

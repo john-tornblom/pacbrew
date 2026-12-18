@@ -1,0 +1,39 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-sdl2_mixer
+pkgver=2.8.2
+pkgrel=1
+pkgdesc="A sample multi-channel audio mixer library."
+arch=('ps4' 'ps5')
+url="https://github.com/libsdl-org/SDL_mixer"
+license=("zlib")
+options=(!strip !libtool staticlibs)
+source=("${url}/releases/download/release-${pkgver}/SDL2_mixer-${pkgver}.tar.gz")
+sha256sums=('938dff531d00ace2296557a6599abe6f34599e2f34f0a4a08a397e2ccac8b8f7')
+groups=("${CARCH}-homebrew-dev")
+makedepends=("${CARCH}-homebrew-sdk" "${CARCH}-homebrew-sdl2")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd SDL2_mixer-$pkgver
+
+    ./configure --prefix="${PREFIX}" --host=x86_64-pc-freebsd \
+		--enable-static --disable-shared
+    ${MAKE}
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd SDL2_mixer-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install
+
+    # Provide SDL2_mixer::SDL2_mixer too, as SDL2's own config does for static-only builds
+    cat >> "${DESTDIR}/usr/lib/cmake/SDL2_mixer/sdl2_mixer-config.cmake" <<'CMAKE_EOF'
+
+if(TARGET SDL2_mixer::SDL2_mixer-static AND NOT TARGET SDL2_mixer::SDL2_mixer)
+  add_library(SDL2_mixer::SDL2_mixer ALIAS SDL2_mixer::SDL2_mixer-static)
+endif()
+CMAKE_EOF
+}

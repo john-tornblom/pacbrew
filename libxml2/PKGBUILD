@@ -1,0 +1,42 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-libxml2
+pkgver=2.15.4
+pkgrel=2
+pkgdesc="XML C parser and toolkit"
+url="https://github.com/GNOME/libxml2"
+arch=('ps4' 'ps5')
+license=('MIT')
+options=(!strip !libtool staticlibs)
+source=("https://github.com/GNOME/libxml2/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('bb01bd9ac9a7403f9706816fd6d3e7888041d32b0211075feb20e755d2a9f29d')
+groups=("${CARCH}-homebrew-dev")
+depends=("${CARCH}-homebrew-xz" "${CARCH}-homebrew-zlib"
+	 "${CARCH}-homebrew-libiconv" "${CARCH}-homebrew-openlibm")
+makedepends=("${CARCH}-homebrew-sdk")
+
+prepare() {
+    source "${TOOLCHAIN}"
+    cd libxml2-$pkgver
+
+    NOCONFIGURE=1 ./autogen.sh
+}
+
+build() {
+    source "${TOOLCHAIN}"
+    cd libxml2-$pkgver
+
+    ./configure --prefix="${PREFIX}" --host=x86_64-pc-freebsd \
+		--enable-static --disable-shared \
+		--without-python
+    ${MAKE} V=1 bin_PROGRAMS=
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd libxml2-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install bin_PROGRAMS=
+
+}

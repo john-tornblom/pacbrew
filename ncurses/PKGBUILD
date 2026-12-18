@@ -1,0 +1,61 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-ncurses
+pkgver=6.6
+pkgrel=1
+pkgdesc='System V Release 4.0 curses emulation library'
+arch=('ps4' 'ps5')
+url='https://invisible-island.net/ncurses/'
+license=('MIT')
+options=(!strip !libtool staticlibs)
+source=("https://ftp.gnu.org/pub/gnu/ncurses/ncurses-${pkgver}.tar.gz")
+sha256sums=('355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11')
+groups=("${CARCH}-homebrew-dev")
+makedepends=("${CARCH}-homebrew-sdk")
+
+# There is no terminfo database on the consoles: only these terminals work
+_fallbacks=xterm-256color,xterm,xterm-color,screen-256color,screen
+_fallbacks+=,tmux-256color,tmux,linux,vt100,vt220,ansi,dumb
+
+build() {
+    cd ncurses-$pkgver
+
+    # tic and infocmp for the build machine, which compile the fallbacks
+    mkdir -p build-host
+    pushd build-host
+    ../configure
+    make -C include
+    make -C progs tic infocmp
+    popd
+
+    source "${TOOLCHAIN}"
+
+    mkdir -p build-${CARCH}
+    cd build-${CARCH}
+    ../configure --prefix="${PREFIX}" --host=x86_64-pc-freebsd \
+		 --with-build-cc=cc --without-shared --without-debug \
+		 --without-cxx-binding --without-ada --without-progs \
+		 --without-tests --without-manpages --enable-overwrite \
+		 --disable-database --with-fallbacks="${_fallbacks}" \
+		 --with-tic-path="${PWD}/../build-host/progs/tic" \
+		 --with-infocmp-path="${PWD}/../build-host/progs/infocmp" \
+		 --enable-pc-files --with-pkg-config-libdir="${PREFIX}/lib/pkgconfig"
+    ${MAKE}
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd ncurses-$pkgver/build-${CARCH}
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install
+    rm -rf "${DESTDIR}${PREFIX}/bin" # ncursesw6-config, without the sysroot
+
+    # Only the wide character libraries are built: let -lncurses and the like use them
+    cd "${DESTDIR}${PREFIX}/lib"
+    ln -sf libncursesw.a libcurses.a
+    for lib in ncurses form panel menu; do
+	ln -sf lib${lib}w.a lib${lib}.a
+	ln -sf ${lib}w.pc pkgconfig/${lib}.pc
+    done
+}

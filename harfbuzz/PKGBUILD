@@ -1,0 +1,31 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-harfbuzz
+pkgver=15.2.0
+pkgrel=2
+arch=('ps4' 'ps5')
+pkgdesc="OpenType text shaping engine"
+url="https://harfbuzz.github.io/"
+license=('MIT')
+options=(!strip !libtool staticlibs)
+source=("https://github.com/harfbuzz/harfbuzz/releases/download/$pkgver/harfbuzz-$pkgver.tar.xz")
+sha256sums=('e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb')
+groups=("${CARCH}-homebrew-dev")
+depends=("${CARCH}-homebrew-freetype"
+	 "${CARCH}-homebrew-libpng" "${CARCH}-homebrew-openlibm" "${CARCH}-homebrew-zlib")
+makedepends=("${CARCH}-homebrew-sdk" "${CARCH}-homebrew-libcxx")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd harfbuzz-$pkgver
+
+    ${MESON} setup --prefix="${PREFIX}" builddir
+    ${MESON} compile -vC builddir
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd harfbuzz-$pkgver
+
+    ${MESON} install -C builddir --destdir "${pkgdir}/${SYSROOT}"
+}

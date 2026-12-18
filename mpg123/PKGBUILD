@@ -1,0 +1,33 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-mpg123
+pkgver=1.34.1
+pkgrel=2
+pkgdesc='Console based real time MPEG Audio Player for Layer 1, 2 and 3'
+url='https://mpg123.de'
+arch=('ps4' 'ps5')
+license=('LGPL2.1')
+source=("https://downloads.sourceforge.net/sourceforge/mpg123/mpg123-${pkgver}.tar.bz2")
+sha256sums=('e96ff1978a60511fa2e23c06bcd056d81f57e2a11de7d3dcbbaca71975fcb0ad')
+options=(!strip !libtool staticlibs)
+groups=("${CARCH}-homebrew-dev")
+depends=("${CARCH}-homebrew-openlibm")
+makedepends=("${CARCH}-homebrew-sdk")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd mpg123-${pkgver}
+
+    ./configure --prefix="${PREFIX}" --host=x86_64-pc-freebsd \
+		--enable-static --disable-shared \
+		--disable-components --enable-libmpg123
+    ${MAKE}
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd mpg123-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install
+}

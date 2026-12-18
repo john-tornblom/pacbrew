@@ -1,0 +1,33 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-fontconfig
+pkgver=2.18.4
+pkgrel=1
+pkgdesc="Library for configuring and customizing font access"
+url='https://www.freedesktop.org/wiki/Software/fontconfig'
+arch=('ps4' 'ps5')
+license=('custom')
+options=(!strip !libtool staticlibs)
+source=("https://gitlab.freedesktop.org/api/v4/projects/890/packages/generic/fontconfig/$pkgver/fontconfig-$pkgver.tar.xz")
+sha256sums=('95013637eff5f81d4871dd16cd098c273264c16d0f9f0b27cc43b81b2794bee3')
+groups=("${CARCH}-homebrew-dev")
+depends=("${CARCH}-homebrew-freetype" "${CARCH}-homebrew-expat")
+makedepends=("${CARCH}-homebrew-sdk")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd fontconfig-$pkgver
+
+    ac_cv_va_copy=C99 ./configure --prefix="${PREFIX}" --host=x86_64-pc-freebsd \
+		--enable-static --disable-shared \
+		--with-default-fonts="/preinst/common/font,/system_ex/common_ex/font2,${PREFIX}/share/fonts"
+    ${MAKE} bin_PROGRAMS=
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd fontconfig-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install bin_PROGRAMS=
+}

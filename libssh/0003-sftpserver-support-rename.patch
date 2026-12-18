@@ -1,0 +1,99 @@
+# Handle rename requests, which the sftp server of libssh refuses as
+# unsupported, and the posix-rename and hardlink extensions, which it offers
+# to clients (OpenSSH then uses them) without handling them.
+diff --git a/src/sftpserver.c b/src/sftpserver.c
+index e93a64e..4ea8d8e 100644
+--- a/src/sftpserver.c
++++ b/src/sftpserver.c
+@@ -1079,6 +1079,9 @@ SSH_SFTP_CALLBACK(process_stat);
+ SSH_SFTP_CALLBACK(process_readlink);
+ SSH_SFTP_CALLBACK(process_symlink);
+ SSH_SFTP_CALLBACK(process_remove);
++SSH_SFTP_CALLBACK(process_rename);
++SSH_SFTP_CALLBACK(process_extended_posix_rename);
++SSH_SFTP_CALLBACK(process_extended_hardlink);
+ SSH_SFTP_CALLBACK(process_extended_statvfs);
+ SSH_SFTP_CALLBACK(process_setstat);
+ SSH_SFTP_CALLBACK(process_fstat);
+@@ -1100,7 +1103,7 @@ const struct sftp_message_handler message_handlers[] = {
+     {"rmdir", NULL, SSH_FXP_RMDIR, process_rmdir},
+     {"realpath", NULL, SSH_FXP_REALPATH, process_realpath},
+     {"stat", NULL, SSH_FXP_STAT, process_stat},
+-    {"rename", NULL, SSH_FXP_RENAME, process_unsupported},
++    {"rename", NULL, SSH_FXP_RENAME, process_rename},
+     {"readlink", NULL, SSH_FXP_READLINK, process_readlink},
+     {"symlink", NULL, SSH_FXP_SYMLINK, process_symlink},
+     {"init", NULL, SSH_FXP_INIT, sftp_reply_version},
+@@ -1109,6 +1112,9 @@ const struct sftp_message_handler message_handlers[] = {
+ 
+ const struct sftp_message_handler extended_handlers[] = {
+     /* here are some extended type handlers */
++    {"posix-rename", "posix-rename@openssh.com", 0,
++     process_extended_posix_rename},
++    {"hardlink", "hardlink@openssh.com", 0, process_extended_hardlink},
+     {"statvfs", "statvfs@openssh.com", 0, process_extended_statvfs},
+     {NULL, NULL, 0, NULL},
+ };
+@@ -2055,6 +2061,62 @@ process_remove(sftp_client_message client_msg)
+     return SSH_OK;
+ }
+ 
++static int
++rename_or_link(sftp_client_message client_msg,
++               const char *name,
++               int (*func)(const char *, const char *),
++               bool replace)
++{
++    const char *oldpath = sftp_client_message_get_filename(client_msg);
++    const char *newpath = ssh_string_get_char(client_msg->data);
++    int status = SSH_FX_OK;
++    struct stat st;
++
++    if (oldpath == NULL || newpath == NULL) {
++        SSH_LOG(SSH_LOG_WARNING, "missing filename from in message");
++        sftp_reply_status(client_msg, SSH_FX_NO_SUCH_FILE, "File name error");
++        return SSH_ERROR;
++    }
++
++    SSH_LOG(SSH_LOG_PROTOCOL, "processing %s: old=%s new=%s",
++            name, oldpath, newpath);
++
++    if (!replace && lstat(newpath, &st) == 0) {
++        sftp_reply_status(client_msg, SSH_FX_FAILURE, "File already exists");
++        return SSH_OK;
++    }
++
++    if (func(oldpath, newpath) < 0) {
++        int saved_errno = errno;
++        SSH_LOG(SSH_LOG_PROTOCOL, "%s failed: %s",
++                name, strerror(saved_errno));
++        status = unix_errno_to_ssh_stat(saved_errno);
++    }
++
++    sftp_reply_status(client_msg, status, NULL);
++
++    return SSH_OK;
++}
++
++static int
++process_rename(sftp_client_message client_msg)
++{
++    /* In version 3 of the protocol, it is an error if newpath exists */
++    return rename_or_link(client_msg, "rename", rename, false);
++}
++
++static int
++process_extended_posix_rename(sftp_client_message client_msg)
++{
++    return rename_or_link(client_msg, "posix-rename", rename, true);
++}
++
++static int
++process_extended_hardlink(sftp_client_message client_msg)
++{
++    return rename_or_link(client_msg, "hardlink", link, false);
++}
++
+ static int
+ process_unsupported(sftp_client_message client_msg)
+ {

@@ -1,0 +1,47 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-libssh
+pkgver=0.12.2
+pkgrel=4
+pkgdesc='Library for accessing ssh client services through C libraries'
+url='https://www.libssh.org/'
+license=('LGPL-2.1-or-later')
+arch=('ps4' 'ps5')
+options=(!strip !libtool staticlibs)
+source=("https://www.libssh.org/files/${pkgver%.*}/libssh-${pkgver}.tar.xz"
+       '0001-fix-sftp-stall-when-using-scp.patch'
+       '0002-sftpserver-fix-file-permissions.patch'
+       '0003-sftpserver-support-rename.patch')
+sha256sums=('49560f677d96e3706a904ac2de1116e25f3680937d51e5c92198fcba4a1c1e9f'
+	   'c73756573e79fcb9476613a13d7b22d1251a9d200a6ad0736a8d4362b95502d9'
+	   '51b84fc289caf5bc8143dfbd155ef9424185dfe816df6ba2f9c52a8fbec1afec'
+	   'be79b1aca2990896aa25a9e64aa8476752171b91d1ea0ec22a96dfe993b71c3f')
+groups=("${CARCH}-homebrew-dev")
+depends=("${CARCH}-homebrew-zlib" "${CARCH}-homebrew-openssl")
+makedepends=("${CARCH}-homebrew-sdk")
+
+prepare() {
+    cd "${srcdir}/libssh-${pkgver}"
+    patch -Np1 -i "${srcdir}/0001-fix-sftp-stall-when-using-scp.patch"
+    patch -Np1 -i "${srcdir}/0002-sftpserver-fix-file-permissions.patch"
+    patch -Np1 -i "${srcdir}/0003-sftpserver-support-rename.patch"
+}
+
+build() {
+    source "${TOOLCHAIN}"
+    cd libssh-$pkgver
+
+    ${CMAKE} -DCMAKE_BUILD_TYPE=Release \
+	     -DWITH_EXAMPLES=NO \
+	     -B build \
+             -S .
+    ${MAKE} -C build
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd libssh-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} -C build install
+}

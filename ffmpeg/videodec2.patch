@@ -1,0 +1,2358 @@
+diff --git a/configure b/configure
+index f5e1fbb..e3eeb2f 100755
+--- a/configure
++++ b/configure
+@@ -368,6 +368,7 @@ External library support:
+   --disable-v4l2-m2m       disable V4L2 mem2mem code [autodetect]
+   --disable-vaapi          disable Video Acceleration API (mainly Unix/Intel) code [autodetect]
+   --disable-vdpau          disable Nvidia Video Decode and Presentation API for Unix code [autodetect]
++  --enable-videodec2       enable PlayStation 4/5 libSceVideodec2 hardware decoding [no]
+   --disable-videotoolbox   disable VideoToolbox code [autodetect]
+   --disable-vulkan         disable Vulkan code [autodetect]
+   --enable-vulkan-static   statically link to libvulkan [no]
+@@ -2177,6 +2178,7 @@ HWACCEL_LIBRARY_LIST="
+     libvpl
+     mmal
+     opencl
++    videodec2
+ "
+ 
+ DOCUMENT_LIST="
+@@ -3623,6 +3625,8 @@ h264_rkmpp_encoder_deps="rkmpp"
+ h264_vaapi_encoder_select="atsc_a53 cbs_h264 vaapi_encode"
+ h264_vulkan_encoder_select="atsc_a53 cbs_h264 vulkan_encode"
+ h264_v4l2m2m_decoder_deps="v4l2_m2m h264_v4l2_m2m"
++h264_videodec2_decoder_deps="videodec2"
++h264_videodec2_decoder_select="h264_mp4toannexb_bsf h264parse h264_sei"
+ h264_v4l2m2m_decoder_select="h264_mp4toannexb_bsf"
+ h264_v4l2m2m_encoder_deps="v4l2_m2m h264_v4l2_m2m"
+ hevc_amf_encoder_deps="amf"
+@@ -3649,6 +3653,8 @@ hevc_vaapi_encoder_deps="VAEncPictureParameterBufferHEVC"
+ hevc_vaapi_encoder_select="atsc_a53 cbs_h265 vaapi_encode"
+ hevc_vulkan_encoder_select="atsc_a53 cbs_h265 vulkan_encode"
+ hevc_v4l2m2m_decoder_deps="v4l2_m2m hevc_v4l2_m2m"
++hevc_videodec2_decoder_deps="videodec2"
++hevc_videodec2_decoder_select="hevc_mp4toannexb_bsf hevcparse hevc_sei"
+ hevc_v4l2m2m_decoder_select="hevc_mp4toannexb_bsf"
+ hevc_v4l2m2m_encoder_deps="v4l2_m2m hevc_v4l2_m2m"
+ mjpeg_cuvid_decoder_deps="cuvid"
+@@ -7450,6 +7456,10 @@ enabled openal            && { check_pkg_config openal "openal >= 1.1" "AL/al.h"
+                                die "ERROR: openal not found"; } &&
+                              { test_cpp_condition "AL/al.h" "defined(AL_VERSION_1_1)" ||
+                                die "ERROR: openal must be installed and version must be 1.1 or compatible"; }
++enabled videodec2         && { check_func_headers dlfcn.h "dlopen dlsym" &&
++                               check_func sceKernelAllocateDirectMemory &&
++                               check_func sceSysmoduleLoadModule ||
++                               die "ERROR: videodec2 requires the PS4/PS5 SDK (libkernel, libSceSysmodule, dlopen)"; }
+ enabled opencl            && { check_pkg_config opencl OpenCL CL/cl.h clEnqueueNDRangeKernel ||
+                                check_lib opencl OpenCL/cl.h clEnqueueNDRangeKernel "-framework OpenCL" ||
+                                check_lib opencl CL/cl.h clEnqueueNDRangeKernel -lOpenCL ||
+diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index 2ea4f94..a8b5300 100644
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -449,6 +449,7 @@ OBJS-$(CONFIG_H264_QSV_DECODER)        += qsvdec.o
+ OBJS-$(CONFIG_H264_QSV_ENCODER)        += qsvenc_h264.o
+ OBJS-$(CONFIG_H264_RKMPP_DECODER)      += rkmppdec.o
+ OBJS-$(CONFIG_H264_RKMPP_ENCODER)      += rkmppenc.o
++OBJS-$(CONFIG_H264_VIDEODEC2_DECODER)  += videodec2dec.o
+ OBJS-$(CONFIG_H264_VAAPI_ENCODER)      += vaapi_encode_h264.o h264_levels.o \
+                                           h2645data.o hw_base_encode_h264.o
+ OBJS-$(CONFIG_H264_VULKAN_ENCODER)     += vulkan_encode.o vulkan_encode_h264.o \
+@@ -479,6 +480,7 @@ OBJS-$(CONFIG_HEVC_QSV_DECODER)        += qsvdec.o
+ OBJS-$(CONFIG_HEVC_QSV_ENCODER)        += qsvenc_hevc.o hevc/ps_enc.o
+ OBJS-$(CONFIG_HEVC_RKMPP_DECODER)      += rkmppdec.o
+ OBJS-$(CONFIG_HEVC_RKMPP_ENCODER)      += rkmppenc.o
++OBJS-$(CONFIG_HEVC_VIDEODEC2_DECODER)  += videodec2dec.o
+ OBJS-$(CONFIG_HEVC_VAAPI_ENCODER)      += vaapi_encode_h265.o h265_profile_level.o \
+                                           h2645data.o hw_base_encode_h265.o
+ OBJS-$(CONFIG_HEVC_VULKAN_ENCODER)     += vulkan_encode.o vulkan_encode_h265.o \
+diff --git a/libavcodec/allcodecs.c b/libavcodec/allcodecs.c
+index b12dcc4..e962676 100644
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -882,6 +882,7 @@ extern const FFCodec ff_h264_oh_encoder;
+ extern const FFCodec ff_h264_qsv_encoder;
+ extern const FFCodec ff_h264_v4l2m2m_encoder;
+ extern const FFCodec ff_h264_vaapi_encoder;
++extern const FFCodec ff_h264_videodec2_decoder;
+ extern const FFCodec ff_h264_videotoolbox_encoder;
+ extern const FFCodec ff_h264_vulkan_encoder;
+ extern const FFCodec ff_hevc_amf_encoder;
+@@ -897,6 +898,7 @@ extern const FFCodec ff_hevc_oh_encoder;
+ extern const FFCodec ff_hevc_qsv_encoder;
+ extern const FFCodec ff_hevc_v4l2m2m_encoder;
+ extern const FFCodec ff_hevc_vaapi_encoder;
++extern const FFCodec ff_hevc_videodec2_decoder;
+ extern const FFCodec ff_hevc_videotoolbox_encoder;
+ extern const FFCodec ff_hevc_vulkan_encoder;
+ extern const FFCodec ff_libkvazaar_encoder;
+diff --git a/libavcodec/videodec2dec.c b/libavcodec/videodec2dec.c
+new file mode 100644
+index 0000000..2acac73
+--- /dev/null
++++ b/libavcodec/videodec2dec.c
+@@ -0,0 +1,2263 @@
++/*
++ * PlayStation 4/5 hardware video decoder (libSceVideodec2)
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/* Without the shared library, SDL2_image::SDL2_image is the static one. */
++
++#include "config.h"
++
++#include <assert.h>
++#include <dlfcn.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/mman.h>
++
++#include "libavutil/common.h"
++#include "libavutil/imgutils.h"
++#include "libavutil/intreadwrite.h"
++#include "libavutil/log.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++#include "libavutil/thread.h"
++
++#include "avcodec.h"
++#include "bytestream.h"
++#include "codec_internal.h"
++#include "decode.h"
++#include "defs.h"
++#include "get_bits.h"
++#include "h2645_parse.h"
++#include "h2645_sei.h"
++#include "h2645_vui.h"
++#include "h264_ps.h"
++#include "hevc/hevc.h"
++#include "hevc/ps.h"
++#include "hwconfig.h"
++
++/* ------------------------------------------------------------------------ */
++/* libSceVideodec2 interface                                                */
++/* ------------------------------------------------------------------------ */
++
++typedef struct SceVideodec2DecoderConfigInfo {
++    uint64_t this_size;
++    uint32_t resource_type;
++    uint32_t codec_type;
++    uint32_t profile;
++    uint32_t max_level;
++    int32_t  max_frame_width;
++    int32_t  max_frame_height;
++    int32_t  max_dpb_frame_count;
++    uint32_t decode_pipeline_depth;
++    void    *compute_queue;
++    uint64_t cpu_affinity_mask;
++    int32_t  cpu_thread_priority;
++    uint8_t  optimize_progressive_video;
++    uint8_t  check_memory_type;
++    uint8_t  reserved0;
++    uint8_t  reserved1;
++    void    *extra_config_info;
++} SceVideodec2DecoderConfigInfo;
++
++typedef struct SceVideodec2DecoderMemoryInfo {
++    uint64_t this_size;
++    uint64_t cpu_memory_size;
++    void    *cpu_memory;
++    uint64_t gpu_memory_size;
++    void    *gpu_memory;
++    uint64_t cpu_gpu_memory_size;
++    void    *cpu_gpu_memory;
++    uint64_t max_frame_buffer_size;
++    uint32_t frame_buffer_alignment;
++    uint32_t reserved0;
++} SceVideodec2DecoderMemoryInfo;
++
++typedef struct SceVideodec2DirectMemoryInfo {
++    uint64_t this_size;
++    uint64_t memory_size;
++    void    *memory;
++    int64_t  phys;      /* its direct memory offset, checked by the library */
++} SceVideodec2DirectMemoryInfo;
++
++typedef struct SceVideodec2ComputeConfigInfo {
++    uint64_t this_size;
++    uint16_t compute_pipe_id;
++    uint16_t compute_queue_id;
++    uint8_t  check_memory_type;
++    uint8_t  reserved0;
++    uint16_t reserved1;
++} SceVideodec2ComputeConfigInfo;
++
++typedef struct SceVideodec2ComputeMemoryInfo {
++    uint64_t this_size;
++    uint64_t cpu_gpu_memory_size;
++    void    *cpu_gpu_memory;
++} SceVideodec2ComputeMemoryInfo;
++
++typedef struct SceVideodec2InputData {
++    uint64_t this_size;
++    void    *au_data;
++    uint64_t au_size;
++    uint64_t pts_data;
++    uint64_t dts_data;
++    uint64_t attached_data;
++} SceVideodec2InputData;
++
++typedef struct SceVideodec2FrameBuffer {
++    uint64_t this_size;
++    void    *frame_buffer;
++    uint64_t frame_buffer_size;
++    uint8_t  is_accepted;
++    uint8_t  reserved[7];
++} SceVideodec2FrameBuffer;
++
++typedef struct SceVideodec2OutputInfo {
++    uint64_t this_size;
++    uint8_t  is_valid;
++    uint8_t  is_error_frame;
++    uint8_t  picture_count;
++    uint8_t  reserved0;
++    uint32_t codec_type;
++    uint32_t frame_width;
++    uint32_t frame_pitch;
++    uint32_t frame_height;
++    uint32_t reserved1;
++    void    *frame_buffer;
++    uint64_t frame_buffer_size;
++    uint32_t frame_format;
++    uint32_t frame_pitch_in_bytes;
++} SceVideodec2OutputInfo;
++
++static_assert(sizeof(SceVideodec2DecoderConfigInfo) == 0x48, "config size");
++static_assert(sizeof(SceVideodec2DecoderMemoryInfo) == 0x48, "memory size");
++static_assert(sizeof(SceVideodec2DirectMemoryInfo)  == 0x20, "direct memory size");
++static_assert(sizeof(SceVideodec2ComputeConfigInfo) == 0x10, "compute cfg size");
++static_assert(sizeof(SceVideodec2ComputeMemoryInfo) == 0x18, "compute mem size");
++static_assert(sizeof(SceVideodec2InputData)         == 0x30, "input size");
++static_assert(sizeof(SceVideodec2FrameBuffer)       == 0x20, "frame size");
++static_assert(sizeof(SceVideodec2OutputInfo)        == 0x38, "output size");
++/* 48 kHz, mono or stereo, 16-bit or float, in blocks of a multiple of 256 frames (256 to 2048). */
++typedef struct VD2PictureInfo {
++    uint64_t this_size;
++    uint8_t  is_valid;
++    uint8_t  reserved[7];
++    uint64_t pts_data;
++    uint64_t dts_data;
++    uint64_t attached_data;
++    uint8_t  rest[0xb8 - 0x28];
++} VD2PictureInfo;
++static_assert(offsetof(VD2PictureInfo, pts_data) == 0x10, "picture info pts");
++static_assert(sizeof(VD2PictureInfo) == 0xb8, "picture info size");
++#define VD2_AVC_PICTURE_INFO_SIZE  0x78
++#define VD2_HEVC_PICTURE_INFO_SIZE 0xb8
++
++#define SCE_SYSMODULE_VIDEODEC2   0x00cf
++#define SCE_VIDEODEC2_CODEC_AVC   1
++#define SCE_VIDEODEC2_CODEC_HEVC  0x000ee049
++
++/* An error here mostly means that it is initialized already; sceAudioOutOpen reports any other. */
++#define SCE_VIDEODEC2_RESOURCE_COMPUTE  1
++#define SCE_VIDEODEC2_RESOURCE_HARDWARE 0x12384
++
++/* kernel memory types / protections */
++#define SCE_KERNEL_WB_ONION       0
++#define SCE_KERNEL_WC_GARLIC      3
++#define SCE_KERNEL_PROT_CPU_RW    0x02
++#define SCE_KERNEL_PROT_CPU_READ  0x01
++#define SCE_KERNEL_PROT_GPU_RW    0x30
++#define VD2_PROT_ALL (SCE_KERNEL_PROT_CPU_RW | SCE_KERNEL_PROT_CPU_READ | SCE_KERNEL_PROT_GPU_RW)
++#define VD2_PAGE                  0x10000 /* 64 KiB */
++
++/* provided by libkernel and libSceSysmodule (linked by default by the SDK) */
++int     sceSysmoduleLoadModule(uint16_t id);
++int64_t sceKernelGetDirectMemorySize(void);
++int     sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end,
++                                      size_t len, size_t align, int type,
++                                      int64_t *phys);
++int     sceKernelMapDirectMemory(void **addr, size_t len, int prot, int flags,
++                                 int64_t phys, size_t align);
++int     sceKernelReleaseDirectMemory(int64_t phys, size_t len);
++int     sceKernelMapNamedFlexibleMemory(void **addr, size_t len, int prot,
++                                        int flags, const char *name);
++
++typedef struct VD2Api {
++    int (*QueryComputeMemoryInfo)(SceVideodec2ComputeMemoryInfo *);
++    int (*AllocateComputeQueue)(const SceVideodec2ComputeConfigInfo *,
++                                const SceVideodec2ComputeMemoryInfo *, void **);
++    int (*ReleaseComputeQueue)(void *);
++    int (*QueryDecoderMemoryInfo)(const SceVideodec2DecoderConfigInfo *,
++                                  SceVideodec2DecoderMemoryInfo *);
++    int (*CreateDecoder)(const SceVideodec2DecoderConfigInfo *,
++                         const SceVideodec2DecoderMemoryInfo *, void **);
++    int (*DeleteDecoder)(void *);
++    int (*Decode)(void *, const SceVideodec2InputData *,
++                  SceVideodec2FrameBuffer *, SceVideodec2OutputInfo *);
++    int (*Flush)(void *, SceVideodec2FrameBuffer *, SceVideodec2OutputInfo *);
++    int (*Reset)(void *);
++    int (*MapDirectMemory)(void *, const SceVideodec2DirectMemoryInfo *);
++    /* the first (and, for a field pair, second) picture's info; optional */
++    int (*GetPictureInfo)(const SceVideodec2OutputInfo *, void *, void *);
++} VD2Api;
++
++static VD2Api   vd2_api;
++static int      vd2_api_status = AVERROR(ENOSYS);
++static AVOnce   vd2_api_once   = AV_ONCE_INIT;
++
++static void vd2_api_load(void)
++{
++    static const char *const libs[] = {
++        "libSceVideodec2.sprx",
++        "/system/common/lib/libSceVideodec2.sprx",
++    };
++    void *handle = NULL;
++    int ret;
++
++    /* The PS5 system functions SDL calls, which the SDK has no headers for. */
++    ret = sceSysmoduleLoadModule(SCE_SYSMODULE_VIDEODEC2);
++    if (ret < 0) {
++        av_log(NULL, AV_LOG_VERBOSE,
++               "videodec2: sceSysmoduleLoadModule failed: 0x%08x\n", ret);
++    }
++
++    for (int i = 0; i < FF_ARRAY_ELEMS(libs) && !handle; i++)
++        handle = dlopen(libs[i], RTLD_NOW);
++    if (!handle) {
++        const char *err = dlerror();
++        av_log(NULL, AV_LOG_ERROR, "videodec2: cannot open libSceVideodec2: %s\n",
++               err ? err : "unknown error");
++        vd2_api_status = AVERROR(ENOSYS);
++        return;
++    }
++
++#define LOAD_SYM(name)                                                   \
++    do {                                                                 \
++        *(void **)&vd2_api.name = dlsym(handle, "sceVideodec2" #name);   \
++        if (!vd2_api.name) {                                             \
++            av_log(NULL, AV_LOG_ERROR,                                   \
++                   "videodec2: missing symbol sceVideodec2" #name "\n"); \
++            vd2_api_status = AVERROR(ENOSYS);                            \
++            return;                                                      \
++        }                                                                \
++    } while (0)
++
++    LOAD_SYM(QueryComputeMemoryInfo);
++    LOAD_SYM(AllocateComputeQueue);
++    LOAD_SYM(ReleaseComputeQueue);
++    LOAD_SYM(QueryDecoderMemoryInfo);
++    LOAD_SYM(CreateDecoder);
++    LOAD_SYM(DeleteDecoder);
++    LOAD_SYM(Decode);
++    LOAD_SYM(Flush);
++    LOAD_SYM(Reset);
++#undef LOAD_SYM
++    /* needed by the hardware decoder only */
++    *(void **)&vd2_api.MapDirectMemory = dlsym(handle, "sceVideodec2MapDirectMemory");
++    /* each picture's timestamp; without it they are matched by count */
++    *(void **)&vd2_api.GetPictureInfo = dlsym(handle, "sceVideodec2GetPictureInfo");
++
++    vd2_api_status = 0;
++}
++
++
++/* ------------------------------------------------------------------------ */
++
++#define VD2_MAX_FRAMES 32
++#define VD2_MAX_PTS    64
++/* One controller per logged-in user, in the user's slot (the player index). */
++#define VD2_INPUT_SLOTS 6       /* pipeline depth (up to 4) + 2 */
++
++/* error handling */
++#define VD2_FAILS_BEFORE_FIRST   8   /* < frame buffers: refused AUs may keep theirs */
++#define VD2_ERRORS_BEFORE_RESYNC 12
++#define VD2_MAX_RESYNCS          6
++#define VD2_MAX_KEYFRAME_WAIT    300
++
++/* the decoder's CPU threads */
++#define VD2_CPU_PRIORITY         700
++#define VD2_CPU_AFFINITY         0x3f
++
++/* A DualSense, with SDL's own signature so that no other driver's mapping is taken for it. */
++#define VD2_GOP_MAX_PACKETS      600
++#define VD2_GOP_MAX_BYTES        (48 << 20)
++
++typedef struct VD2Memory {
++    void   *addr;
++    size_t  size;
++    int64_t phys;      /* -1 when not direct memory */
++} VD2Memory;
++
++/* what the decoder instance is configured for */
++typedef struct VD2Params {
++    int interlaced;
++    int ten_bit;
++    int uhd;
++    int level;         /* stream level_idc, 0 if unknown */
++    int dpb;           /* reference/reorder pictures, 0 if unknown */
++    AVRational fps;    /* frame rate from the SPS's VUI, 0/0 if unknown */
++} VD2Params;
++
++typedef struct VD2Context {
++    const AVClass *class;
++
++    /* options */
++    int sw_fallback;
++    int resource_opt;       /* -1: auto (hardware, else compute) */
++
++    int resource;           /* in use */
++    int pipeline_depth;     /* access units the decoder works on at once */
++
++    void *queue;
++    void *decoder;
++    VD2Params cur;     /* configuration of the open decoder */
++
++    VD2Memory compute_mem;
++    VD2Memory cpu_mem;
++    VD2Memory gpu_mem;
++    VD2Memory cpu_gpu_mem;
++    VD2Memory input_mem[VD2_INPUT_SLOTS];
++    int       input_slot;       /* of the access unit last prepared */
++    /* A window drawn in software: two buffers, flipped at vblank. VideoOut is opened with the first one. */
++    VD2Memory input_hw;
++    size_t    input_hw_slot;    /* size of each slot */
++    VD2Memory frame_mem;
++
++    int    nb_frames;
++    size_t frame_size;
++    int    frame_busy[VD2_MAX_FRAMES]; /* accepted by the decoder, not output yet */
++    int    next_frame;
++
++    int lsb_aligned;      /* 10-bit layout: -1 unknown, 0 MSB (P010), 1 LSB */
++
++    /* presentation timestamps of access units in flight */
++    int64_t pts[VD2_MAX_PTS];
++    int     nb_pts;
++
++    /* USB and Bluetooth keyboards, and the on-screen keyboard, whose text ends with Return. */
++    int      h264_frame_mbs_only;   /* of the active SPS */
++    int      h264_log2_max_frame_num;
++    int      field_open;            /* the last access unit was a first field */
++    unsigned field_frame_num;       /* ... with this frame_num */
++    int      field_bottom;          /* ... and this parity */
++    int      paff_logged;
++
++    /* OpenGL and OpenGL ES through Mesa's EGL, whose native window is any non-zero value. */
++    int64_t  submit_pts;
++    /* those trusted: 1 once one matched a pts sent, 0 once they did not */
++    int      picinfo_ok;
++    int      picinfo_misses;
++
++    /* stream parsing */
++    H2645Packet    h2645;
++    H264ParamSets  h264_ps;
++    HEVCParamSets  hevc_ps;
++    /* Declared in .note.dlopen, for packaging tools. */
++    H2645SEI       hdr_sei;
++    uint8_t       *last_ps;       /* parameter set NAL units last parsed */
++    int            last_ps_size;
++    char           stream_desc[160];
++
++    /* state */
++    int need_extradata;  /* prepend Annex-B extradata to next AU */
++    int wait_keyframe;
++    int skip_rasl;
++    int waited;
++    int pictures_out;
++    int fails_before_first;
++    int errors_in_row;
++    int resyncs;
++    int no_shrink;       /* the decoder refused a smaller DPB */
++    int cleaning;        /* strip AUD/SEI/filler from access units */
++    int need_idr;        /* restart only at an IDR (not at an I slice) */
++    int fatal;
++    int eof;
++
++    AVPacket *pkt;
++
++    /* software fallback: FFmpeg's own decoder, once the hardware gave up */
++    AVCodecContext *sw;
++    int             sw_eof;          /* flush packet sent */
++    AVPacket      **gop;             /* since the last start point */
++    int             nb_gop, gop_next;
++    size_t          gop_bytes;
++    int             gop_valid;       /* begins at a start point, complete */
++    int64_t         last_pts;        /* of the last picture output */
++    int             replay_hw;       /* feeding the kept AUs to the hardware */
++    int             in_trouble;      /* failing since the last picture */
++    AVFrame        *sw_frame;
++} VD2Context;
++
++
++static size_t vd2_align(size_t v, size_t a)
++{
++    return (v + a - 1) & ~(a - 1);
++}
++
++static int vd2_alloc_direct(AVCodecContext *avctx, VD2Memory *mem, size_t size,
++                            size_t align, int type, int prot)
++{
++    int64_t phys = 0;
++    void *addr = NULL;
++    int ret;
++
++    align = FFMAX(align, VD2_PAGE);
++    size  = vd2_align(size, VD2_PAGE);
++
++    ret = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(),
++                                        size, align, type, &phys);
++    if (ret) {
++        av_log(avctx, AV_LOG_ERROR,
++               "sceKernelAllocateDirectMemory(%zu KiB, type %d) failed: 0x%08x\n",
++               size >> 10, type, ret);
++        return AVERROR(ENOMEM);
++    }
++    ret = sceKernelMapDirectMemory(&addr, size, prot, 0, phys, align);
++    if (ret || !addr) {
++        av_log(avctx, AV_LOG_ERROR, "sceKernelMapDirectMemory failed: 0x%08x\n", ret);
++        sceKernelReleaseDirectMemory(phys, size);
++        return AVERROR(ENOMEM);
++    }
++    mem->addr = addr;
++    mem->size = size;
++    mem->phys = phys;
++    return 0;
++}
++
++static void vd2_free_mem(VD2Memory *mem)
++{
++    if (mem->addr)
++        munmap(mem->addr, mem->size);
++    if (mem->phys >= 0 && mem->size)
++        sceKernelReleaseDirectMemory(mem->phys, mem->size);
++    mem->addr = NULL;
++    mem->size = 0;
++    mem->phys = -1;
++}
++
++/* CPU-only workspace: flexible memory, or direct memory when exhausted */
++static int vd2_alloc_cpu(AVCodecContext *avctx, VD2Memory *mem, size_t size)
++{
++    void *addr = NULL;
++    int ret;
++
++    size = vd2_align(size, VD2_PAGE);
++    ret  = sceKernelMapNamedFlexibleMemory(&addr, size,
++                                           SCE_KERNEL_PROT_CPU_RW | SCE_KERNEL_PROT_CPU_READ,
++                                           0, "ffmpeg-videodec2");
++    if (!ret && addr) {
++        mem->addr = addr;
++        mem->size = size;
++        mem->phys = -1;
++        return 0;
++    }
++    av_log(avctx, AV_LOG_VERBOSE,
++           "flexible memory for the CPU workspace failed (0x%08x), using direct memory\n",
++           ret);
++    return vd2_alloc_direct(avctx, mem, size, VD2_PAGE, SCE_KERNEL_WB_ONION,
++                            SCE_KERNEL_PROT_CPU_RW | SCE_KERNEL_PROT_CPU_READ);
++}
++
++/* ------------------------------------------------------------------------ */
++
++static void vd2_close_decoder(VD2Context *s)
++{
++    if (s->decoder)
++        vd2_api.DeleteDecoder(s->decoder);
++    s->decoder = NULL;
++
++    vd2_free_mem(&s->frame_mem);
++    vd2_free_mem(&s->cpu_gpu_mem);
++    vd2_free_mem(&s->gpu_mem);
++    vd2_free_mem(&s->cpu_mem);
++}
++
++static void vd2_gop_clear(VD2Context *s);
++
++/* everything the hardware decoder holds */
++static void vd2_release_hw(VD2Context *s)
++{
++    vd2_close_decoder(s);
++    if (s->queue)
++        vd2_api.ReleaseComputeQueue(s->queue);
++    s->queue = NULL;
++    for (int i = 0; i < VD2_INPUT_SLOTS; i++)
++        vd2_free_mem(&s->input_mem[i]);
++    vd2_free_mem(&s->input_hw);
++    vd2_free_mem(&s->compute_mem);
++}
++
++static av_cold int vd2_close(AVCodecContext *avctx)
++{
++    VD2Context *s = avctx->priv_data;
++
++    vd2_release_hw(s);
++    ff_h2645_sei_reset(&s->hdr_sei);
++    ff_h2645_packet_uninit(&s->h2645);
++    ff_h264_ps_uninit(&s->h264_ps);
++    ff_hevc_ps_uninit(&s->hevc_ps);
++    av_freep(&s->last_ps);
++    avcodec_free_context(&s->sw);
++    av_frame_free(&s->sw_frame);
++    vd2_gop_clear(s);
++    av_freep(&s->gop);
++    av_packet_free(&s->pkt);
++    return 0;
++}
++
++static void vd2_resync(VD2Context *s)
++{
++    memset(s->frame_busy, 0, sizeof(s->frame_busy));
++    s->nb_pts         = 0;
++    s->field_open     = 0;
++    s->need_extradata = 1;
++    s->wait_keyframe  = 1;
++    s->skip_rasl      = 1;
++    s->waited         = 0;
++    s->errors_in_row  = 0;
++    s->eof            = 0;
++}
++
++/* Map a block of direct memory to the hardware decoder */
++static int vd2_map_direct(AVCodecContext *avctx, const VD2Memory *mem)
++{
++    VD2Context *s = avctx->priv_data;
++    SceVideodec2DirectMemoryInfo info = { .this_size = sizeof(info) };
++    int ret;
++
++    if (!mem->addr || !mem->size)
++        return 0;
++    if (!vd2_api.MapDirectMemory || mem->phys < 0)
++        return AVERROR(ENOSYS);
++    info.memory_size = mem->size;
++    info.memory      = mem->addr;
++    info.phys        = mem->phys;
++    ret = vd2_api.MapDirectMemory(s->decoder, &info);
++    if (ret)
++        av_log(avctx, AV_LOG_VERBOSE, "sceVideodec2MapDirectMemory of %zu KiB: 0x%08x\n",
++               mem->size >> 10, ret);
++    return ret;
++}
++
++/* A TV remote over HDMI CEC, reported as a keyboard. */
++static int vd2_alloc_input_hw(AVCodecContext *avctx)
++{
++    VD2Context *s = avctx->priv_data;
++    const int slots   = FFMIN(s->pipeline_depth + 2, VD2_INPUT_SLOTS);
++    const size_t slot = vd2_align(FFMAX(s->frame_size / 2, 2 << 20), VD2_PAGE);
++
++    if (s->input_hw.addr && s->input_hw_slot >= slot &&
++        s->input_hw.size >= slot * slots)
++        return 0;
++    vd2_free_mem(&s->input_hw);
++    s->input_hw_slot = slot;
++    return vd2_alloc_direct(avctx, &s->input_hw, slot * slots, VD2_PAGE,
++                            SCE_KERNEL_WB_ONION,
++                            VD2_PROT_ALL);
++}
++
++static uint8_t *vd2_input_addr(VD2Context *s)
++{
++    if (s->input_hw.addr)
++        return (uint8_t *)s->input_hw.addr + s->input_slot * s->input_hw_slot;
++    return s->input_mem[s->input_slot].addr;
++}
++
++/* Copies what changed of a linear image into VideoOut's 64 KiB R_X tiles (512x128 pixels of 32 bits). */
++static int vd2_hw_to_compute(AVCodecContext *avctx, const char *what, int rc)
++{
++    VD2Context *s = avctx->priv_data;
++
++    if (s->resource != SCE_VIDEODEC2_RESOURCE_HARDWARE || s->resource_opt >= 0)
++        return 0;
++    if (rc)
++        av_log(avctx, AV_LOG_WARNING, "the video decoder hardware %s the stream (0x%08x): "
++               "using the compute decoder\n", what, rc);
++    else
++        av_log(avctx, AV_LOG_WARNING, "the video decoder hardware %s the stream: "
++               "using the compute decoder\n", what);
++    vd2_close_decoder(s);
++    vd2_free_mem(&s->input_hw);
++    s->resource = SCE_VIDEODEC2_RESOURCE_COMPUTE;
++    return 1;
++}
++
++/* (Re)create the decoder instance for the given stream parameters */
++/* The memory the decoder needs in a configuration (0), or the error. */
++static int vd2_query_memory(const SceVideodec2DecoderConfigInfo *cfg,
++                            SceVideodec2DecoderMemoryInfo *mem)
++{
++    memset(mem, 0, sizeof(*mem));
++    mem->this_size = sizeof(*mem);
++    return vd2_api.QueryDecoderMemoryInfo(cfg, mem);
++}
++
++static int vd2_open_decoder(AVCodecContext *avctx, const VD2Params *p)
++{
++    VD2Context *s = avctx->priv_data;
++    SceVideodec2DecoderConfigInfo cfg = { .this_size = sizeof(cfg) };
++    SceVideodec2DecoderMemoryInfo mem;
++    const int h264 = avctx->codec_id == AV_CODEC_ID_H264;
++    const int uhd  = p->uhd;
++    const char *name = h264 ? "H.264" : (p->ten_bit ? "HEVC Main10" : "HEVC");
++    enum AVPixelFormat fmts[] = { p->ten_bit ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12,
++                                  AV_PIX_FMT_NONE };
++    uint32_t default_level;
++    int dpb, ret;
++
++    vd2_close_decoder(s);
++
++    /* The PS5's one display; windows are fullscreen, and Mesa's libraries present by themselves. */
++    s->pipeline_depth = uhd ? 4 : 1;
++
++    ret = ff_get_format(avctx, fmts);
++    if (ret < 0)
++        return ret;
++    avctx->pix_fmt = avctx->sw_pix_fmt = ret;
++
++    /* Vulkan through libvulkan.so.1 (Mesa's RADV), presenting on a VK_KHR_display surface. */
++    dpb = p->dpb > 0 ? FFMIN(p->dpb + 1, 16) : 16;
++
++    cfg.resource_type    = s->resource;
++    cfg.codec_type       = h264 ? SCE_VIDEODEC2_CODEC_AVC : SCE_VIDEODEC2_CODEC_HEVC;
++    if (h264) {
++        cfg.profile      = 100;                     /* High (covers Baseline/Main) */
++        cfg.max_level    = uhd ? 52 : 51;
++    } else {
++        cfg.profile      = p->ten_bit ? 2 : 1;      /* Main10 / Main */
++        cfg.max_level    = uhd ? 153 : 123;         /* level_idc: 5.1 / 4.1 */
++    }
++    cfg.max_frame_width  = uhd ? 3840 : 1920;
++    cfg.max_frame_height = uhd ? 2176 : 1088;
++    cfg.max_dpb_frame_count   = dpb;
++    /* The PlayStation 5 (the SDK's toolchain sets PS5): FreeBSD with drivers of its own. */
++    cfg.decode_pipeline_depth = s->pipeline_depth;
++    cfg.compute_queue         = s->queue;
++    cfg.cpu_affinity_mask     = VD2_CPU_AFFINITY;
++    cfg.cpu_thread_priority   = VD2_CPU_PRIORITY;
++    cfg.optimize_progressive_video = !p->interlaced;
++
++    /* streams tagged above the default level are refused otherwise */
++    default_level = cfg.max_level;
++    if (p->level > 0 && (uint32_t)p->level > default_level)
++        cfg.max_level = FFMIN((uint32_t)p->level, h264 ? 52u : 156u);
++
++    ret = vd2_query_memory(&cfg, &mem);
++    if (ret && cfg.max_level != default_level) {
++        av_log(avctx, AV_LOG_VERBOSE, "level %u refused (0x%08x), using %u\n",
++               cfg.max_level, ret, default_level);
++        cfg.max_level = default_level;
++        ret = vd2_query_memory(&cfg, &mem);
++    }
++    if (ret && s->pipeline_depth > 1) {
++        /* No file dialogs, no USB HID devices (controllers are read through libScePad). */
++        av_log(avctx, AV_LOG_VERBOSE, "pipeline depth %d refused (0x%08x), using 1\n",
++               s->pipeline_depth, ret);
++        cfg.decode_pipeline_depth = s->pipeline_depth = 1;
++        ret = vd2_query_memory(&cfg, &mem);
++    }
++    if (ret && dpb < 16) {
++        av_log(avctx, AV_LOG_VERBOSE, "DPB of %d refused (0x%08x), using 16\n",
++               dpb, ret);
++        cfg.max_dpb_frame_count = dpb = 16;
++        s->no_shrink = 1;
++        ret = vd2_query_memory(&cfg, &mem);
++    }
++    if (ret && vd2_hw_to_compute(avctx, "refused", ret))
++        return vd2_open_decoder(avctx, p);
++    if (ret) {
++        av_log(avctx, AV_LOG_ERROR,
++               "sceVideodec2QueryDecoderMemoryInfo (%s %dx%d%s): 0x%08x\n",
++               name, cfg.max_frame_width, cfg.max_frame_height,
++               p->interlaced ? " interlaced" : "", ret);
++        return AVERROR(ENOSYS);
++    }
++
++    /* frame buffers: the reference pictures and those waiting for output */
++    s->nb_frames = FFMIN(dpb + 4 + s->pipeline_depth - 1, VD2_MAX_FRAMES);
++
++    if (mem.cpu_memory_size) {
++        ret = vd2_alloc_cpu(avctx, &s->cpu_mem, mem.cpu_memory_size);
++        if (ret < 0)
++            return ret;
++        mem.cpu_memory      = s->cpu_mem.addr;
++        mem.cpu_memory_size = s->cpu_mem.size;
++    }
++    if (mem.gpu_memory_size) {
++        ret = vd2_alloc_direct(avctx, &s->gpu_mem, mem.gpu_memory_size, VD2_PAGE,
++                               SCE_KERNEL_WC_GARLIC, VD2_PROT_ALL);
++        if (ret < 0)
++            return ret;
++        mem.gpu_memory      = s->gpu_mem.addr;
++        mem.gpu_memory_size = s->gpu_mem.size;
++    }
++    if (mem.cpu_gpu_memory_size) {
++        ret = vd2_alloc_direct(avctx, &s->cpu_gpu_mem, mem.cpu_gpu_memory_size,
++                               VD2_PAGE, SCE_KERNEL_WB_ONION, VD2_PROT_ALL);
++        if (ret < 0)
++            return ret;
++        mem.cpu_gpu_memory      = s->cpu_gpu_mem.addr;
++        mem.cpu_gpu_memory_size = s->cpu_gpu_mem.size;
++    }
++
++    s->frame_size = vd2_align(mem.max_frame_buffer_size,
++                              FFMAX(VD2_PAGE, mem.frame_buffer_alignment));
++    ret = vd2_alloc_direct(avctx, &s->frame_mem, s->frame_size * s->nb_frames,
++                           mem.frame_buffer_alignment, SCE_KERNEL_WB_ONION,
++                           VD2_PROT_ALL);
++    if (ret < 0)
++        return ret;
++
++    ret = vd2_api.CreateDecoder(&cfg, &mem, &s->decoder);
++    if (ret) {
++        s->decoder = NULL;
++        if (vd2_hw_to_compute(avctx, "was not created for", ret))
++            return vd2_open_decoder(avctx, p);
++        av_log(avctx, AV_LOG_ERROR, "sceVideodec2CreateDecoder: 0x%08x\n", ret);
++        return AVERROR_EXTERNAL;
++    }
++    if (s->resource == SCE_VIDEODEC2_RESOURCE_HARDWARE) {
++        /* The PlayStation 5: the system's own video, audio and input, POSIX for the rest. */
++        ret = vd2_alloc_input_hw(avctx);
++        if (ret < 0)
++            return ret;
++        ret = vd2_map_direct(avctx, &s->input_hw);
++        if (!ret)
++            ret = vd2_map_direct(avctx, &s->gpu_mem);
++        if (!ret)
++            ret = vd2_map_direct(avctx, &s->cpu_gpu_mem);
++        if (!ret)
++            ret = vd2_map_direct(avctx, &s->frame_mem);
++        if (ret && vd2_hw_to_compute(avctx, "did not map the memory for", ret))
++            return vd2_open_decoder(avctx, p);
++        if (ret) {
++            av_log(avctx, AV_LOG_ERROR, "sceVideodec2MapDirectMemory: 0x%08x\n", ret);
++            return AVERROR_EXTERNAL;
++        }
++    }
++    ret = vd2_api.Reset(s->decoder);
++    if (ret && vd2_hw_to_compute(avctx, "was not reset for", ret))
++        return vd2_open_decoder(avctx, p);
++    if (ret) {
++        av_log(avctx, AV_LOG_ERROR, "sceVideodec2Reset: 0x%08x\n", ret);
++        return AVERROR_EXTERNAL;
++    }
++
++    av_log(avctx, AV_LOG_INFO,
++           "%s %s decoder up to %dx%d, level %u, %s, DPB %d, pipeline %d: "
++           "decoder memory %"PRIu64" KiB CPU + %"PRIu64" KiB GPU + %"PRIu64
++           " KiB shared, %d frame buffers of %zu KiB\n",
++           name, s->resource == SCE_VIDEODEC2_RESOURCE_HARDWARE ? "hardware" : "compute",
++           cfg.max_frame_width, cfg.max_frame_height, cfg.max_level,
++           p->interlaced ? "interlaced" : "progressive", dpb, s->pipeline_depth,
++           (uint64_t)s->cpu_mem.size >> 10, (uint64_t)s->gpu_mem.size >> 10,
++           (uint64_t)s->cpu_gpu_mem.size >> 10, s->nb_frames, s->frame_size >> 10);
++
++    s->cur         = *p;
++    s->cur.level   = cfg.max_level;
++    s->cur.uhd     = uhd;
++    s->cur.dpb     = p->dpb > 0 ? FFMIN(dpb, 16) : 16;
++    s->lsb_aligned = -1;
++    s->next_frame  = 0;
++    vd2_resync(s);
++    return 0;
++}
++
++/* ------------------------------------------------------------------------ */
++/* Annex-B helpers                                                          */
++/* ------------------------------------------------------------------------ */
++
++/* first byte after the next start code at or after p, or end */
++static const uint8_t *vd2_find_nal(const uint8_t *p, const uint8_t *end)
++{
++    for (; p + 3 <= end; p++)
++        if (!p[0] && !p[1] && p[2] == 1)
++            return p + 3;
++    return end;
++}
++
++typedef struct VD2Nal {
++    const uint8_t *data;
++    int size;
++} VD2Nal;
++
++/* iterate NAL units of an Annex-B buffer; *pos starts at NULL */
++static int vd2_next_nal(const uint8_t *buf, int size, const uint8_t **pos, VD2Nal *nal)
++{
++    const uint8_t *end = buf + size;
++    const uint8_t *start = *pos ? *pos : vd2_find_nal(buf, end);
++    const uint8_t *next, *nal_end;
++
++    while (start < end) {
++        next    = vd2_find_nal(start, end);
++        nal_end = next == end ? end : next - 3;
++        while (nal_end > start && !nal_end[-1])  /* zero bytes of the next start code */
++            nal_end--;
++        *pos = next;
++        if (nal_end > start) {
++            nal->data = start;
++            nal->size = nal_end - start;
++            return 1;
++        }
++        start = next;
++    }
++    *pos = end;
++    return 0;
++}
++
++static int vd2_is_annexb(const uint8_t *p, int size)
++{
++    return size >= 4 && (AV_RB24(p) == 1 || AV_RB32(p) == 1);
++}
++
++static int vd2_nal_type(AVCodecContext *avctx, const VD2Nal *nal)
++{
++    return avctx->codec_id == AV_CODEC_ID_H264 ? nal->data[0] & 0x1f
++                                               : (nal->data[0] >> 1) & 0x3f;
++}
++
++static int vd2_nal_is_ps(AVCodecContext *avctx, int type)
++{
++    return avctx->codec_id == AV_CODEC_ID_H264 ? type == 7 || type == 8
++                                               : type >= HEVC_NAL_VPS && type <= HEVC_NAL_PPS;
++}
++
++static int vd2_nal_is_vcl(AVCodecContext *avctx, int type)
++{
++    return avctx->codec_id == AV_CODEC_ID_H264 ? type >= 1 && type <= 5 : type <= 31;
++}
++
++/* The SDK's crt only initializes the system modules that the program itself links. */
++static int vd2_nal_keep(AVCodecContext *avctx, int type)
++{
++    if (avctx->codec_id == AV_CODEC_ID_H264)
++        return (type >= 1 && type <= 5) || type == 7 || type == 8 ||
++               type == 10 || type == 11;
++    return type <= 34 || type == HEVC_NAL_EOS_NUT || type == HEVC_NAL_EOB_NUT;
++}
++
++/* A preprocessor macro that is only defined if compiling for the PlayStation 5 (a FreeBSD system too). */
++static unsigned vd2_ue(const uint8_t *p, int size, int *bit)
++{
++    int zeros = 0;
++    unsigned v = 0;
++
++    while (*bit < size * 8 && !((p[*bit >> 3] >> (7 - (*bit & 7))) & 1) && zeros < 31) {
++        zeros++;
++        (*bit)++;
++    }
++    (*bit)++;
++    for (int i = 0; i < zeros && *bit < size * 8; i++, (*bit)++)
++        v = (v << 1) | ((p[*bit >> 3] >> (7 - (*bit & 7))) & 1);
++    return (1u << zeros) - 1 + v;
++}
++
++/* <pthread_np.h> needs <sys/param.h> on older FreeBSD, whose ALIGN conflicts with dav1d's. */
++static int vd2_nal_is_start(AVCodecContext *avctx, const VD2Nal *nal, int type)
++{
++    if (avctx->codec_id == AV_CODEC_ID_H264) {
++        if (type == 5)
++            return 2;
++        if (type == 1 && nal->size > 1) {
++            int bit = 0;
++            unsigned slice_type;
++            vd2_ue(nal->data + 1, FFMIN(nal->size - 1, 8), &bit); /* first_mb */
++            slice_type = vd2_ue(nal->data + 1, FFMIN(nal->size - 1, 8), &bit);
++            return slice_type % 5 == 2 || slice_type % 5 == 4;
++        }
++        return 0;
++    }
++    return (type >= HEVC_NAL_BLA_W_LP && type <= HEVC_NAL_RSV_IRAP_VCL23) ? 2 : 0;
++}
++
++/* ------------------------------------------------------------------------ */
++/* Stream parameters from the SPS                                           */
++/* ------------------------------------------------------------------------ */
++
++/* @file H.264 / HEVC decoding with the console's libSceVideodec2, which is the same on PS4 and PS5. */
++static void vd2_export_vui(AVCodecContext *avctx, const H2645VUI *vui)
++{
++    if (vui->video_signal_type_present_flag)
++        avctx->color_range = vui->video_full_range_flag ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
++    if (vui->colour_description_present_flag) {
++        avctx->color_primaries = vui->colour_primaries;
++        avctx->color_trc       = vui->transfer_characteristics;
++        avctx->colorspace      = vui->matrix_coeffs;
++    }
++    if (vui->chroma_loc_info_present_flag)
++        avctx->chroma_sample_location = vui->chroma_location;
++}
++
++static const int vd2_h264_max_dpb_mbs[][2] = {
++    { 10, 396 }, { 11, 900 }, { 12, 2376 }, { 13, 2376 }, { 20, 2376 },
++    { 21, 4752 }, { 22, 8100 }, { 30, 8100 }, { 31, 18000 }, { 32, 20480 },
++    { 40, 32768 }, { 41, 32768 }, { 42, 34816 }, { 50, 110400 },
++    { 51, 184320 }, { 52, 184320 },
++};
++
++static int vd2_h264_params(AVCodecContext *avctx, const SPS *sps, VD2Params *p)
++{
++    VD2Context *s = avctx->priv_data;
++    const int mbs = sps->mb_width * sps->mb_height;
++    int dpb = 16;
++
++    if (sps->bitstream_restriction_flag) {
++        dpb = sps->max_dec_frame_buffering;
++    } else if (mbs > 0) {
++        for (int i = 0; i < FF_ARRAY_ELEMS(vd2_h264_max_dpb_mbs); i++)
++            if (vd2_h264_max_dpb_mbs[i][0] == sps->level_idc)
++                dpb = vd2_h264_max_dpb_mbs[i][1] / mbs;
++    }
++    dpb = av_clip(FFMAX(dpb, sps->ref_frame_count), 1, 16);
++
++    p->interlaced = !sps->frame_mbs_only_flag;
++    s->h264_frame_mbs_only     = sps->frame_mbs_only_flag;
++    s->h264_log2_max_frame_num = sps->log2_max_frame_num;
++    p->ten_bit    = 0;
++    p->level      = sps->level_idc;
++    p->uhd        = sps->mb_width * 16 > 1920 || sps->mb_height * 16 > 1088;
++    p->dpb        = dpb;
++    /* a tick is a field */
++    p->fps        = sps->timing_info_present_flag && sps->num_units_in_tick
++                    ? av_make_q(sps->time_scale, 2 * sps->num_units_in_tick)
++                    : (AVRational){ 0, 0 };
++    snprintf(s->stream_desc, sizeof(s->stream_desc),
++             "H.264 profile %d level %d, %dx%d coded, %s%s, %d-bit %s, %d ref "
++             "frames, DPB %d",
++             sps->profile_idc, sps->level_idc,
++             sps->mb_width * 16, sps->mb_height * 16,
++             sps->frame_mbs_only_flag ? "progressive" : "interlaced",
++             sps->mb_aff ? " (MBAFF)" : "", sps->bit_depth_luma,
++             sps->chroma_format_idc == 1 ? "4:2:0" : "not 4:2:0",
++             sps->ref_frame_count, dpb);
++    vd2_export_vui(avctx, &sps->vui);
++    if (sps->bit_depth_luma != 8 || sps->chroma_format_idc != 1) {
++        av_log(avctx, AV_LOG_WARNING, "unsupported by the hardware: %s\n",
++               s->stream_desc);
++        return AVERROR(ENOSYS);
++    }
++    return 1;
++}
++
++static int vd2_hevc_params(AVCodecContext *avctx, const HEVCSPS *sps, VD2Params *p)
++{
++    VD2Context *s = avctx->priv_data;
++    const int dpb = av_clip(sps->temporal_layer[sps->max_sub_layers - 1].max_dec_pic_buffering,
++                            1, 16);
++
++    p->interlaced = sps->ptl.general_ptl.interlaced_source_flag;
++    p->ten_bit    = sps->bit_depth > 8;
++    p->level      = sps->ptl.general_ptl.level_idc;
++    p->uhd        = sps->width > 1920 || sps->height > 1088;
++    p->dpb        = dpb;
++    snprintf(s->stream_desc, sizeof(s->stream_desc),
++             "HEVC profile %d level %d, %dx%d, %d-bit, chroma format %d, DPB %d",
++             sps->ptl.general_ptl.profile_idc, sps->ptl.general_ptl.level_idc,
++             sps->width, sps->height, sps->bit_depth, sps->chroma_format_idc, dpb);
++    vd2_export_vui(avctx, &sps->vui.common);
++    if ((sps->bit_depth != 8 && sps->bit_depth != 10) ||
++        sps->chroma_format_idc != 1) {
++        av_log(avctx, AV_LOG_WARNING, "unsupported by the hardware: %s\n",
++               s->stream_desc);
++        return AVERROR(ENOSYS);
++    }
++    return 1;
++}
++
++/* the stream's SPS: in practice id 0, else the first one present */
++static int vd2_params_from_ps(AVCodecContext *avctx, VD2Params *p)
++{
++    VD2Context *s = avctx->priv_data;
++
++    if (avctx->codec_id == AV_CODEC_ID_H264) {
++        for (int i = 0; i < FF_ARRAY_ELEMS(s->h264_ps.sps_list); i++)
++            if (s->h264_ps.sps_list[i])
++                return vd2_h264_params(avctx, s->h264_ps.sps_list[i], p);
++    } else {
++        for (int i = 0; i < FF_ARRAY_ELEMS(s->hevc_ps.sps_list); i++)
++            if (s->hevc_ps.sps_list[i])
++                return vd2_hevc_params(avctx, s->hevc_ps.sps_list[i], p);
++    }
++    return 0;
++}
++
++/* The start of SceVideodec2AvcPictureInfo (0x78 bytes) and SceVideodec2HevcPictureInfo (0xb8). */
++static int vd2_parse_ps(AVCodecContext *avctx, const uint8_t *buf, int size,
++                        VD2Params *p)
++{
++    VD2Context *s = avctx->priv_data;
++    const int h264 = avctx->codec_id == AV_CODEC_ID_H264;
++    int found = 0, ret;
++
++    ret = ff_h2645_packet_split(&s->h2645, buf, size, avctx, 0,
++                                avctx->codec_id, 0);
++    if (ret < 0)
++        return 0;
++
++    for (int i = 0; i < s->h2645.nb_nals; i++) {
++        H2645NAL *nal = &s->h2645.nals[i];
++        GetBitContext gb = nal->gb;
++
++        if (h264 && nal->type == 7) {
++            if (ff_h264_decode_seq_parameter_set(&gb, avctx, &s->h264_ps, 1) >= 0)
++                found = 1;
++        } else if (!h264 && nal->type == HEVC_NAL_VPS) {
++            ff_hevc_decode_nal_vps(&gb, avctx, &s->hevc_ps);
++        } else if (!h264 && nal->type == HEVC_NAL_SPS) {
++            if (ff_hevc_decode_nal_sps(&gb, avctx, &s->hevc_ps, nal->nuh_layer_id, 0) >= 0)
++                found = 1;
++        }
++    }
++    if (!found)
++        return 0;
++    ret = vd2_params_from_ps(avctx, p);
++    if (ret > 0)
++        av_log(avctx, AV_LOG_INFO, "stream: %s\n", s->stream_desc);
++    return ret;
++}
++
++/* parameter sets of avcC / hvcC extradata, as Annex-B */
++static int vd2_extradata_to_annexb(AVCodecContext *avctx, uint8_t **out, int *out_size)
++{
++    const int h264 = avctx->codec_id == AV_CODEC_ID_H264;
++    GetByteContext gb;
++    uint8_t *buf = NULL;
++    int size = 0;
++
++#define APPEND_NAL(len)                                                    \
++    do {                                                                   \
++        if ((len) > bytestream2_get_bytes_left(&gb) ||                     \
++            av_reallocp(&buf, size + (len) + 4) < 0)                       \
++            goto done;                                                     \
++        AV_WB32(buf + size, 1);                                            \
++        bytestream2_get_buffer(&gb, buf + size + 4, (len));                \
++        size += (len) + 4;                                                 \
++    } while (0)
++
++    if (h264) {
++        /* avcC: 5 bytes, SPS count, SPS..., PPS count, PPS... */
++        int cnt;
++        if (avctx->extradata_size < 7)
++            goto done;
++        bytestream2_init(&gb, avctx->extradata + 5, avctx->extradata_size - 5);
++        cnt = bytestream2_get_byte(&gb) & 0x1f;
++        for (int i = 0; i < cnt && bytestream2_get_bytes_left(&gb) > 2; i++) {
++            int len = bytestream2_get_be16(&gb);
++            APPEND_NAL(len);
++        }
++        cnt = bytestream2_get_byte(&gb);
++        for (int i = 0; i < cnt && bytestream2_get_bytes_left(&gb) > 2; i++) {
++            int len = bytestream2_get_be16(&gb);
++            APPEND_NAL(len);
++        }
++    } else {
++        /* hvcC: arrays of length-prefixed NAL units after 22 bytes */
++        int nb_arrays;
++        if (avctx->extradata_size < 23)
++            goto done;
++        bytestream2_init(&gb, avctx->extradata + 22, avctx->extradata_size - 22);
++        nb_arrays = bytestream2_get_byte(&gb);
++        for (int i = 0; i < nb_arrays && bytestream2_get_bytes_left(&gb) > 3; i++) {
++            int cnt;
++            bytestream2_skip(&gb, 1);
++            cnt = bytestream2_get_be16(&gb);
++            for (int j = 0; j < cnt && bytestream2_get_bytes_left(&gb) > 2; j++) {
++                int len = bytestream2_get_be16(&gb);
++                APPEND_NAL(len);
++            }
++        }
++    }
++#undef APPEND_NAL
++done:
++    *out      = buf;
++    *out_size = size;
++    return size > 0;
++}
++
++/* resource types: the GPU's compute queues, and the video decoder hardware */
++static int vd2_h264_too_fast(AVCodecContext *avctx, const VD2Params *p)
++{
++    if (avctx->codec_id != AV_CODEC_ID_H264 || !p->uhd || !p->fps.num || !p->fps.den ||
++        av_cmp_q(p->fps, av_make_q(61, 2)) <= 0)
++        return 0;
++    av_log(avctx, AV_LOG_INFO, "H.264 beyond 1080p at %.2f fps: left to the software decoder\n",
++           av_q2d(p->fps));
++    return 1;
++}
++
++static int vd2_params_differ(const VD2Context *s, const VD2Params *p)
++{
++    const VD2Params *cur = &s->cur;
++
++    if (cur->interlaced != p->interlaced || cur->ten_bit != p->ten_bit ||
++        (p->uhd && !cur->uhd) || p->level > cur->level || p->dpb > cur->dpb)
++        return 1;
++    /* before the first picture, shrink to what the stream needs */
++    return !s->pictures_out && !s->no_shrink && p->dpb > 0 && p->dpb + 1 < cur->dpb;
++}
++
++/* Loads the decoder and the modules it depends on. */
++static int vd2_check_ps(AVCodecContext *avctx, const uint8_t *data, int size)
++{
++    VD2Context *s = avctx->priv_data;
++    const uint8_t *pos = NULL;
++    uint8_t *ps = NULL;
++    int ps_size = 0, ret;
++    VD2Params p = s->cur;
++    VD2Nal nal;
++
++    /* collect the parameter set NAL units of this AU */
++    while (vd2_next_nal(data, size, &pos, &nal)) {
++        int type = vd2_nal_type(avctx, &nal);
++        if (vd2_nal_is_vcl(avctx, type))
++            break;
++        if (!vd2_nal_is_ps(avctx, type))
++            continue;
++        ret = av_reallocp(&ps, ps_size + nal.size + 4);
++        if (ret < 0)
++            return ret;
++        AV_WB32(ps + ps_size, 1);
++        memcpy(ps + ps_size + 4, nal.data, nal.size);
++        ps_size += nal.size + 4;
++    }
++    if (!ps_size)
++        return 0;
++    if (ps_size == s->last_ps_size && !memcmp(ps, s->last_ps, ps_size)) {
++        av_free(ps);
++        return 0;
++    }
++    av_free(s->last_ps);
++    s->last_ps      = ps;
++    s->last_ps_size = ps_size;
++
++    ret = vd2_parse_ps(avctx, ps, ps_size, &p);
++    if (ret <= 0)
++        return ret;
++    /* the software decoder takes over, from the last keyframe */
++    if (s->sw_fallback && vd2_h264_too_fast(avctx, &p))
++        return AVERROR(ENOSYS);
++    if (!vd2_params_differ(s, &p))
++        return 0;
++
++    av_log(avctx, AV_LOG_INFO, "configuring the decoder for %s\n", s->stream_desc);
++    if (s->pictures_out) {
++        /* mid-stream: never shrink */
++        p.level = FFMAX(p.level, s->cur.level);
++        p.uhd  |= s->cur.uhd;
++        p.dpb   = FFMAX(p.dpb, s->cur.dpb);
++    }
++    ret = vd2_open_decoder(avctx, &p);
++    if (ret < 0)
++        return ret;
++    return 1;
++}
++
++/* ------------------------------------------------------------------------ */
++
++static av_cold int vd2_init(AVCodecContext *avctx)
++{
++    VD2Context *s = avctx->priv_data;
++
++    s->picinfo_ok = -1; /* not known yet */
++    SceVideodec2ComputeMemoryInfo cmem = { .this_size = sizeof(cmem) };
++    SceVideodec2ComputeConfigInfo ccfg = { .this_size = sizeof(ccfg) };
++    const int h264 = avctx->codec_id == AV_CODEC_ID_H264;
++    const int w = FFMAX(avctx->coded_width,  avctx->width);
++    const int h = FFMAX(avctx->coded_height, avctx->height);
++    VD2Params p = { 0 };
++    int ret;
++
++    s->compute_mem.phys = s->cpu_mem.phys = s->gpu_mem.phys = -1;
++    s->cpu_gpu_mem.phys = s->frame_mem.phys = -1;
++    for (int i = 0; i < VD2_INPUT_SLOTS; i++)
++        s->input_mem[i].phys = -1;
++    s->input_hw.phys = -1;
++    s->resource    = s->resource_opt >= 0 ? s->resource_opt : SCE_VIDEODEC2_RESOURCE_HARDWARE;
++    s->lsb_aligned = -1;
++    s->last_pts    = AV_NOPTS_VALUE;
++
++    ff_thread_once(&vd2_api_once, vd2_api_load);
++    if (vd2_api_status < 0)
++        return vd2_api_status;
++
++    /* refuse what the hardware cannot do, so the caller falls back early */
++    if (h264) {
++        switch (avctx->profile) {
++        case AV_PROFILE_UNKNOWN:
++        case AV_PROFILE_H264_BASELINE:
++        case AV_PROFILE_H264_CONSTRAINED_BASELINE:
++        case AV_PROFILE_H264_MAIN:
++        case AV_PROFILE_H264_EXTENDED:
++        case AV_PROFILE_H264_HIGH:
++            break;
++        default:
++            av_log(avctx, AV_LOG_VERBOSE, "unsupported H.264 profile %d\n",
++                   avctx->profile);
++            return AVERROR(ENOSYS);
++        }
++    } else {
++        switch (avctx->profile) {
++        case AV_PROFILE_UNKNOWN:
++        case AV_PROFILE_HEVC_MAIN:
++        case AV_PROFILE_HEVC_MAIN_STILL_PICTURE:
++            break;
++        case AV_PROFILE_HEVC_MAIN_10:
++            p.ten_bit = 1;
++            break;
++        default:
++            av_log(avctx, AV_LOG_VERBOSE, "unsupported HEVC profile %d\n",
++                   avctx->profile);
++            return AVERROR(ENOSYS);
++        }
++    }
++    if (avctx->pix_fmt == AV_PIX_FMT_YUV420P10 || avctx->pix_fmt == AV_PIX_FMT_P010) {
++        if (h264)
++            return AVERROR(ENOSYS);
++        p.ten_bit = 1;
++    } else if (avctx->pix_fmt != AV_PIX_FMT_NONE &&
++               avctx->pix_fmt != AV_PIX_FMT_YUV420P &&
++               avctx->pix_fmt != AV_PIX_FMT_YUVJ420P &&
++               avctx->pix_fmt != AV_PIX_FMT_NV12) {
++        av_log(avctx, AV_LOG_VERBOSE, "unsupported pixel format %s\n",
++               av_get_pix_fmt_name(avctx->pix_fmt));
++        return AVERROR(ENOSYS);
++    }
++
++    /* what the container says; the SPS (below, or in-band later) decides */
++    p.interlaced = avctx->field_order > AV_FIELD_PROGRESSIVE;
++    p.uhd        = w > 1920 || h > 1088;
++    p.level      = avctx->level > 0 ? avctx->level : 0;
++
++    if (avctx->extradata_size > 0) {
++        if (vd2_is_annexb(avctx->extradata, avctx->extradata_size)) {
++            ret = vd2_parse_ps(avctx, avctx->extradata, avctx->extradata_size, &p);
++        } else {
++            uint8_t *annexb;
++            int annexb_size;
++            ret = 0;
++            if (vd2_extradata_to_annexb(avctx, &annexb, &annexb_size))
++                ret = vd2_parse_ps(avctx, annexb, annexb_size, &p);
++            av_free(annexb);
++        }
++        if (ret == AVERROR(ENOSYS))
++            return ret;
++    }
++    /* the caller's next decoder takes it */
++    if (vd2_h264_too_fast(avctx, &p))
++        return AVERROR(ENOSYS);
++
++    s->pkt = av_packet_alloc();
++    if (!s->pkt)
++        return AVERROR(ENOMEM);
++
++    /* compute queue the decoder runs its GPU work on */
++    ret = vd2_api.QueryComputeMemoryInfo(&cmem);
++    if (ret) {
++        av_log(avctx, AV_LOG_ERROR, "sceVideodec2QueryComputeMemoryInfo: 0x%08x\n", ret);
++        return AVERROR_EXTERNAL;
++    }
++    ret = vd2_alloc_direct(avctx, &s->compute_mem, cmem.cpu_gpu_memory_size,
++                           VD2_PAGE, SCE_KERNEL_WB_ONION, VD2_PROT_ALL);
++    if (ret < 0)
++        return ret;
++    cmem.cpu_gpu_memory      = s->compute_mem.addr;
++    cmem.cpu_gpu_memory_size = s->compute_mem.size;
++    ret = vd2_api.AllocateComputeQueue(&ccfg, &cmem, &s->queue);
++    if (ret) {
++        s->queue = NULL;
++        av_log(avctx, AV_LOG_ERROR, "sceVideodec2AllocateComputeQueue: 0x%08x\n", ret);
++        return AVERROR_EXTERNAL;
++    }
++
++    /* access unit buffers: with a pipeline the library still reads earlier ones after the call */
++    ret = vd2_alloc_direct(avctx, &s->input_mem[0], 1 << 20, VD2_PAGE,
++                           SCE_KERNEL_WB_ONION,
++                           VD2_PROT_ALL);
++    if (ret < 0)
++        return ret;
++
++    return vd2_open_decoder(avctx, &p);
++}
++
++/* ------------------------------------------------------------------------ */
++
++static uint8_t *vd2_frame_addr(VD2Context *s, int idx)
++{
++    return (uint8_t *)s->frame_mem.addr + (size_t)idx * s->frame_size;
++}
++
++static int vd2_frame_index(VD2Context *s, const void *buf)
++{
++    const uint8_t *base = s->frame_mem.addr;
++    const uint8_t *p    = buf;
++
++    if (!base || !p || p < base || p >= base + s->frame_size * s->nb_frames)
++        return -1;
++    return (p - base) / s->frame_size;
++}
++
++/* round-robin: the buffer handed back the longest ago is offered first */
++static int vd2_next_free_frame(VD2Context *s)
++{
++    for (int n = 0; n < s->nb_frames; n++) {
++        int i = (s->next_frame + n) % s->nb_frames;
++        if (!s->frame_busy[i]) {
++            s->next_frame = (i + 1) % s->nb_frames;
++            return i;
++        }
++    }
++    return -1;
++}
++
++static void vd2_push_pts(VD2Context *s, int64_t pts)
++{
++    int i;
++
++    if (pts == AV_NOPTS_VALUE)
++        return;
++    if (s->nb_pts == VD2_MAX_PTS) {
++        /* drop the oldest (smallest) entry; something got out of step */
++        memmove(s->pts, s->pts + 1, (VD2_MAX_PTS - 1) * sizeof(*s->pts));
++        s->nb_pts--;
++    }
++    /* keep sorted ascending */
++    i = s->nb_pts;
++    while (i > 0 && s->pts[i - 1] > pts) {
++        s->pts[i] = s->pts[i - 1];
++        i--;
++    }
++    s->pts[i] = pts;
++    s->nb_pts++;
++}
++
++static int64_t vd2_pop_pts(VD2Context *s);
++
++/* access units since the last keyframe, for the software decoder when the hardware gives up */
++static int vd2_take_pts(VD2Context *s, int64_t pts)
++{
++    for (int i = 0; i < s->nb_pts; i++) {
++        if (s->pts[i] == pts) {
++            memmove(s->pts, s->pts + i + 1, (s->nb_pts - i - 1) * sizeof(*s->pts));
++            s->nb_pts -= i + 1;
++            return 1;
++        }
++        if (s->pts[i] > pts)
++            break;
++    }
++    return 0;
++}
++
++/* the hardware decoder's input buffers: one block, as it cannot be unmapped */
++static int64_t vd2_picture_pts(AVCodecContext *avctx, VD2Context *s,
++                               const SceVideodec2OutputInfo *out)
++{
++    VD2PictureInfo first = { 0 }, second = { 0 };
++    int64_t pts;
++
++    if (!vd2_api.GetPictureInfo || !s->picinfo_ok || !out->picture_count)
++        return vd2_pop_pts(s);
++
++    first.this_size = second.this_size = avctx->codec_id == AV_CODEC_ID_H264
++        ? VD2_AVC_PICTURE_INFO_SIZE : VD2_HEVC_PICTURE_INFO_SIZE;
++    if (vd2_api.GetPictureInfo(out, &first, out->picture_count > 1 ? &second : NULL) < 0 ||
++        !first.is_valid)
++        return vd2_pop_pts(s);
++
++    pts = (int64_t)first.pts_data;
++    if (pts == AV_NOPTS_VALUE)
++        return pts; /* its access unit had none */
++    if (vd2_take_pts(s, pts)) {
++        if (s->picinfo_ok < 0)
++            av_log(avctx, AV_LOG_VERBOSE, "timestamps from the decoder's picture info\n");
++        s->picinfo_ok = 1;
++        return pts;
++    }
++    /* H.264 field pictures: two access units make one picture, which takes the first one's timestamp. */
++    if (s->picinfo_ok < 0 && ++s->picinfo_misses >= 8) {
++        av_log(avctx, AV_LOG_WARNING,
++               "the decoder's picture info has no timestamps sent; matching by count\n");
++        s->picinfo_ok = 0;
++    }
++    return vd2_pop_pts(s);
++}
++
++static int64_t vd2_pop_pts(VD2Context *s)
++{
++    int64_t pts;
++
++    if (!s->nb_pts)
++        return AV_NOPTS_VALUE;
++    /* output is in presentation order: the smallest outstanding pts is ours */
++    pts = s->pts[0];
++    memmove(s->pts, s->pts + 1, (s->nb_pts - 1) * sizeof(*s->pts));
++    s->nb_pts--;
++    return pts;
++}
++
++static void vd2_detect_alignment(AVCodecContext *avctx, VD2Context *s,
++                                 const uint8_t *data, int pitch, int w, int h)
++{
++    uint16_t lo = 0, hi = 0;
++
++    for (int y = 0; y < h; y += FFMAX(1, h / 64)) {
++        const uint16_t *row = (const uint16_t *)(data + (size_t)y * pitch);
++        for (int x = 0; x < w; x += FFMAX(1, w / 64)) {
++            lo |= row[x] & 0x003f;
++            hi |= row[x] & 0xfc00;
++        }
++    }
++    if (hi) {
++        s->lsb_aligned = 0;
++        av_log(avctx, AV_LOG_VERBOSE, "10-bit output is MSB aligned (P010)\n");
++    } else if (lo) {
++        s->lsb_aligned = 1;
++        av_log(avctx, AV_LOG_VERBOSE, "10-bit output is LSB aligned, shifting to P010\n");
++    }
++}
++
++static void vd2_copy_plane16_shift(uint8_t *dst, int dst_linesize,
++                                   const uint8_t *src, int src_linesize,
++                                   int samples, int rows)
++{
++    for (int y = 0; y < rows; y++) {
++        const uint16_t *s = (const uint16_t *)(src + (size_t)y * src_linesize);
++        uint16_t       *d = (uint16_t *)(dst + (size_t)y * dst_linesize);
++        for (int x = 0; x < samples; x++)
++            d[x] = s[x] << 6;
++    }
++}
++
++/* CPU copy of a picture into a system memory frame (NV12 / P010) */
++static void vd2_copy_sw(AVCodecContext *avctx, AVFrame *dst, const uint8_t *luma,
++                       const uint8_t *chroma, int pitch, int w, int h)
++{
++    VD2Context *s = avctx->priv_data;
++    const int ten_bit = s->cur.ten_bit;
++
++    if (ten_bit && s->lsb_aligned != 0) {
++        vd2_copy_plane16_shift(dst->data[0], dst->linesize[0], luma, pitch, w, h);
++        vd2_copy_plane16_shift(dst->data[1], dst->linesize[1],
++                               chroma, pitch, FFALIGN(w, 2), (h + 1) / 2);
++    } else {
++        const int bpp = ten_bit ? 2 : 1;
++        av_image_copy_plane(dst->data[0], dst->linesize[0], luma, pitch, w * bpp, h);
++        av_image_copy_plane(dst->data[1], dst->linesize[1],
++                            chroma, pitch, FFALIGN(w, 2) * bpp, (h + 1) / 2);
++    }
++}
++
++static int vd2_output(AVCodecContext *avctx, const SceVideodec2OutputInfo *out,
++                      AVFrame *frame)
++{
++    VD2Context *s = avctx->priv_data;
++    const int ten_bit = s->cur.ten_bit;
++    const uint8_t *luma, *chroma;
++    int idx, pitch, w, h, ret;
++
++    if (!out->is_valid || !out->frame_buffer || !out->frame_pitch)
++        return AVERROR(EAGAIN);
++
++    idx = vd2_frame_index(s, out->frame_buffer);
++    if (idx < 0) {
++        av_log(avctx, AV_LOG_ERROR, "decoder returned a foreign frame buffer\n");
++        return AVERROR_EXTERNAL;
++    }
++
++    pitch = ten_bit ? (out->frame_pitch_in_bytes ? out->frame_pitch_in_bytes
++                                                 : out->frame_pitch * 2)
++                    : out->frame_pitch;
++
++    /* the pts given with the access unit, which the decoder hands back with its picture */
++    w = out->frame_width;
++    h = out->frame_height;
++    if (avctx->width  > 0 && avctx->width  <= w && w - avctx->width  < 16)
++        w = avctx->width;
++    if (avctx->height > 0 && avctx->height <= h && h - avctx->height < 16)
++        h = avctx->height;
++
++    if (w != avctx->width || h != avctx->height) {
++        ret = ff_set_dimensions(avctx, w, h);
++        if (ret < 0)
++            goto done;
++    }
++
++    luma   = out->frame_buffer;
++    chroma = luma + (size_t)pitch * out->frame_height;
++    if (ten_bit && s->lsb_aligned < 0)
++        vd2_detect_alignment(avctx, s, luma, pitch, w, h);
++    ret = ff_get_buffer(avctx, frame, 0);
++    if (ret < 0)
++        goto done;
++    vd2_copy_sw(avctx, frame, luma, chroma, pitch, w, h);
++
++    /* HDR metadata, where the container gave none */
++    if (s->hdr_sei.mastering_display.present || s->hdr_sei.content_light.present) {
++        H2645SEI hdr = { 0 };
++        hdr.mastering_display = s->hdr_sei.mastering_display;
++        hdr.content_light     = s->hdr_sei.content_light;
++        ret = ff_h2645_sei_to_frame(frame, &hdr, avctx->codec_id, avctx, NULL,
++                                    ten_bit ? 10 : 8, ten_bit ? 10 : 8, 0);
++        if (ret < 0)
++            goto done;
++    }
++
++    frame->pts      = vd2_picture_pts(avctx, s, out);
++    if (frame->pts != AV_NOPTS_VALUE)
++        s->last_pts = frame->pts;
++    frame->pkt_dts  = AV_NOPTS_VALUE;
++    frame->duration = 0;
++    if (s->cur.interlaced)
++        frame->flags |= AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST;
++    s->pictures_out++;
++    s->in_trouble = 0;
++    s->resyncs  = 0;
++    s->need_idr = 0;
++    ret = 0;
++
++done:
++    if (ret < 0)
++        av_frame_unref(frame);
++    /* the picture is out: the buffer is ours */
++    s->frame_busy[idx] = 0;
++    return ret;
++}
++
++/* the stream's latest HDR metadata, which holds for the pictures after it */
++static void vd2_restart(VD2Context *s)
++{
++    s->fails_before_first = 0;
++    if (s->gop_valid && s->nb_gop) {
++        s->replay_hw = 1;
++        s->gop_next  = 0;
++    }
++}
++
++/* The hardware decoder's input buffers: each half a frame buffer (at least 2 MiB) */
++static int vd2_trouble(AVCodecContext *avctx, const char *what)
++{
++    VD2Context *s = avctx->priv_data;
++
++    vd2_api.Reset(s->decoder);
++    vd2_resync(s);
++
++    if (!s->pictures_out && vd2_hw_to_compute(avctx, "failed on", 0)) {
++        VD2Params p = s->cur;
++        if (vd2_open_decoder(avctx, &p) < 0) {
++            s->fatal = 1;
++            return AVERROR_EXTERNAL;
++        }
++        vd2_restart(s);
++        return AVERROR(EAGAIN);
++    }
++    if (!s->pictures_out) {
++        if (!s->cleaning) {
++            /* some streams are only accepted without them (seen on the PS5) */
++            av_log(avctx, AV_LOG_WARNING,
++                   "%s; retrying without SEI/AUD/filler NAL units\n", what);
++            s->cleaning = 1;
++            vd2_restart(s);
++            return AVERROR(EAGAIN);
++        }
++        av_log(avctx, AV_LOG_ERROR, "%s without producing a picture; giving up\n",
++               what);
++        s->fatal = 1;
++        return AVERROR_EXTERNAL;
++    }
++
++    if (++s->resyncs > (s->sw_fallback ? 1 : VD2_MAX_RESYNCS)) {
++        av_log(avctx, AV_LOG_ERROR, "%s again; giving up\n", what);
++        s->fatal = 1;
++        return AVERROR_EXTERNAL;
++    }
++    av_log(avctx, AV_LOG_WARNING, "%s; resetting the decoder\n", what);
++    s->in_trouble = 1;
++    s->need_idr   = 1;
++    return AVERROR(EAGAIN);
++}
++
++/* The video decoder hardware failed: try the compute decoder. True to open the decoder again. */
++static int vd2_failed(AVCodecContext *avctx, int rc)
++{
++    VD2Context *s = avctx->priv_data;
++
++    s->errors_in_row++;
++    if (s->errors_in_row <= 3) {
++        if (rc)
++            av_log(avctx, AV_LOG_WARNING, "sceVideodec2Decode: 0x%08x\n", rc);
++        else
++            av_log(avctx, AV_LOG_WARNING, "decoder reported an error frame\n");
++    }
++    s->in_trouble = 1;
++    if (!s->pictures_out) {
++        /* nothing shown yet: do not keep the user waiting */
++        if (++s->fails_before_first >= VD2_FAILS_BEFORE_FIRST) {
++            char what[64];
++            snprintf(what, sizeof(what), "the decoder refused %d access units",
++                     s->fails_before_first);
++            return vd2_trouble(avctx, what);
++        }
++        return AVERROR(EAGAIN);
++    }
++
++    /* mid-stream: resync on the next keyframe rather than freeze */
++    if (s->errors_in_row >= VD2_ERRORS_BEFORE_RESYNC) {
++        char what[64];
++        snprintf(what, sizeof(what), "%d decode errors in a row", s->errors_in_row);
++        return vd2_trouble(avctx, what);
++    }
++    return AVERROR(EAGAIN);
++}
++
++/* Auto: 4 for UHD, where one picture can take longer than a frame interval, 1 otherwise. */
++static int vd2_prepare_input(AVCodecContext *avctx, const uint8_t *data, int size,
++                             int prepend_extradata, int *out_size)
++{
++    VD2Context *s = avctx->priv_data;
++    const size_t need = (size_t)(prepend_extradata ? avctx->extradata_size : 0) * 2 +
++                        (size_t)size * 2 + 64;
++    VD2Memory *mem;
++    uint8_t *dst;
++    int n = 0, ret;
++
++    /* Reference pictures the stream needs (+1 to be safe), or the codec maximum. */
++    s->input_slot = (s->input_slot + 1) % FFMIN(s->pipeline_depth + 2, VD2_INPUT_SLOTS);
++    mem = &s->input_mem[s->input_slot];
++    if (s->input_hw.addr) {
++        /* what the copy below can take: start codes in place of NAL sizes */
++        const size_t used = (size_t)(prepend_extradata ? avctx->extradata_size : 0) * 2 +
++                            (size_t)size + 1024;
++        if (used > s->input_hw_slot) {
++            av_log(avctx, AV_LOG_ERROR, "access unit of %d bytes, larger than the "
++                   "%zu KiB input buffers of the hardware decoder: dropped\n",
++                   size, s->input_hw_slot >> 10);
++            return AVERROR(ENOMEM);
++        }
++    } else if (need > mem->size) {
++        vd2_free_mem(mem);
++        ret = vd2_alloc_direct(avctx, mem, FFMAX(need, 1 << 20), VD2_PAGE,
++                               SCE_KERNEL_WB_ONION,
++                               VD2_PROT_ALL);
++        if (ret < 0)
++            return ret;
++    }
++    dst = vd2_input_addr(s);
++
++    for (int pass = prepend_extradata ? 0 : 1; pass < 2; pass++) {
++        const uint8_t *buf = pass ? data : avctx->extradata;
++        const int buf_size = pass ? size : avctx->extradata_size;
++        const uint8_t *pos = NULL;
++        VD2Nal nal;
++
++        if (pass && !s->cleaning) {
++            memcpy(dst + n, data, size);
++            n += size;
++            break;
++        }
++        while (vd2_next_nal(buf, buf_size, &pos, &nal)) {
++            int type = vd2_nal_type(avctx, &nal);
++            if (s->cleaning && !vd2_nal_keep(avctx, type))
++                continue;
++            AV_WB32(dst + n, 1);
++            memcpy(dst + n + 4, nal.data, nal.size);
++            n += nal.size + 4;
++        }
++    }
++    *out_size = n;
++    return 0;
++}
++
++static int vd2_submit(AVCodecContext *avctx, const uint8_t *data, int size,
++                      int prepend_extradata, AVFrame *frame)
++{
++    VD2Context *s = avctx->priv_data;
++    SceVideodec2InputData   in  = { .this_size = sizeof(in) };
++    SceVideodec2FrameBuffer fb  = { .this_size = sizeof(fb) };
++    SceVideodec2OutputInfo  out = { .this_size = sizeof(out) };
++    int idx, ret, au_size = 0;
++
++    idx = vd2_next_free_frame(s);
++    if (idx < 0) {
++        /* refused access units can leave their frame with the decoder */
++        char what[64];
++        snprintf(what, sizeof(what), "all %d frame buffers are held by the decoder",
++                 s->nb_frames);
++        return vd2_trouble(avctx, what);
++    }
++
++    ret = vd2_prepare_input(avctx, data, size, prepend_extradata, &au_size);
++    if (ret < 0)
++        return ret;
++    if (!au_size)
++        return AVERROR(EAGAIN);
++
++    in.au_data  = vd2_input_addr(s);
++    in.au_size  = au_size;
++    in.pts_data = (uint64_t)s->submit_pts;
++    in.dts_data = UINT64_MAX;
++
++    fb.frame_buffer      = vd2_frame_addr(s, idx);
++    fb.frame_buffer_size = s->frame_size;
++
++    ret = vd2_api.Decode(s->decoder, &in, &fb, &out);
++    if (fb.is_accepted)
++        s->frame_busy[idx] = 1;
++
++    if (ret || out.is_error_frame) {
++        /* a damaged picture: drop it, but keep its buffer and pts in step */
++        int out_idx = !ret && out.is_valid ? vd2_frame_index(s, out.frame_buffer) : -1;
++        if (out_idx >= 0) {
++            s->frame_busy[out_idx] = 0;
++            vd2_pop_pts(s);
++        }
++        return vd2_failed(avctx, ret);
++    }
++
++    s->errors_in_row = 0;
++    return vd2_output(avctx, &out, frame);
++}
++
++static int vd2_drain(AVCodecContext *avctx, AVFrame *frame)
++{
++    VD2Context *s = avctx->priv_data;
++    SceVideodec2FrameBuffer fb  = { .this_size = sizeof(fb) };
++    SceVideodec2OutputInfo  out = { .this_size = sizeof(out) };
++    int idx, ret;
++
++    if (s->eof)
++        return AVERROR_EOF;
++
++    idx = vd2_next_free_frame(s);
++    if (idx < 0) {
++        s->eof = 1;
++        return AVERROR_EOF;
++    }
++    fb.frame_buffer      = vd2_frame_addr(s, idx);
++    fb.frame_buffer_size = s->frame_size;
++
++    ret = vd2_api.Flush(s->decoder, &fb, &out);
++    if (fb.is_accepted)
++        s->frame_busy[idx] = 1;
++    if (ret || !out.is_valid) {
++        s->eof = 1;
++        /* depth 1: every call returns the picture it completed; deeper, one of an earlier access unit */
++        if ((!s->pictures_out || s->in_trouble) && s->sw_fallback &&
++            s->gop_valid && s->nb_gop) {
++            av_log(avctx, AV_LOG_WARNING,
++                   "the stream ended with the decoder failing\n");
++            s->fatal = 1;
++            return AVERROR_EXTERNAL;
++        }
++        return AVERROR_EOF;
++    }
++    ret = vd2_output(avctx, &out, frame);
++    if (ret == AVERROR(EAGAIN)) {
++        s->eof = 1;
++        return AVERROR_EOF;
++    }
++    return ret;
++}
++
++/* the PS5's own library refuses deeper pipelines for 10-bit: fall back to depth 1 */
++static int vd2_h264_field(const VD2Context *s, const VD2Nal *nal, unsigned *frame_num)
++{
++    uint8_t rbsp[24];
++    int n = 0, zeros = 0, bit = 0, field = 0;
++
++    *frame_num = 0;
++    if (s->h264_frame_mbs_only || !s->h264_log2_max_frame_num || nal->size < 2)
++        return 0;
++    /* unescaped: 00 00 03 is 00 00 */
++    for (int i = 1; i < nal->size && n < (int)sizeof(rbsp); i++) {
++        if (zeros >= 2 && nal->data[i] == 3) {
++            zeros = 0;
++            continue;
++        }
++        zeros = nal->data[i] ? 0 : zeros + 1;
++        rbsp[n++] = nal->data[i];
++    }
++    vd2_ue(rbsp, n, &bit);  /* first_mb_in_slice */
++    vd2_ue(rbsp, n, &bit);  /* slice_type */
++    vd2_ue(rbsp, n, &bit);  /* pic_parameter_set_id */
++    for (int i = 0; i < s->h264_log2_max_frame_num && bit < n * 8; i++, bit++)
++        *frame_num = (*frame_num << 1) | ((rbsp[bit >> 3] >> (7 - (bit & 7))) & 1);
++    if (bit + 2 > n * 8)
++        return 0;
++    if ((rbsp[bit >> 3] >> (7 - (bit & 7))) & 1) {  /* field_pic_flag */
++        bit++;
++        field = 1 + ((rbsp[bit >> 3] >> (7 - (bit & 7))) & 1);
++    }
++    return field;
++}
++
++/* without, the hardware decoder is not reset (FATAL_STATE) and refuses to decode */
++/* NAL units the decoder needs; it may refuse access units with others (AUD, SEI, filler). */
++static void vd2_parse_hdr_sei(AVCodecContext *avctx, const VD2Nal *nal)
++{
++    VD2Context *s = avctx->priv_data;
++    const int header = avctx->codec_id == AV_CODEC_ID_H264 ? 1 : 2;
++    uint8_t rbsp[1024 + AV_INPUT_BUFFER_PADDING_SIZE];
++    int n = 0, zeros = 0, pos;
++
++    /* unsigned Exp-Golomb from the start of a slice header (escaped data) */
++    for (int i = header; i < nal->size && n < 1024; i++) {
++        if (zeros >= 2 && nal->data[i] == 3) {
++            zeros = 0;
++            continue;
++        }
++        zeros = nal->data[i] ? 0 : zeros + 1;
++        rbsp[n++] = nal->data[i];
++    }
++    memset(rbsp + n, 0, AV_INPUT_BUFFER_PADDING_SIZE);
++
++    pos = 0;
++    while (n - pos > 2) {
++        unsigned type = 0, size = 0;
++        while (pos < n && rbsp[pos] == 0xff)
++            type += rbsp[pos++];
++        if (pos >= n)
++            break;
++        type += rbsp[pos++];
++        while (pos < n && rbsp[pos] == 0xff)
++            size += rbsp[pos++];
++        if (pos >= n)
++            break;
++        size += rbsp[pos++];
++        if (size > n - pos)
++            break;
++        if (type == SEI_TYPE_MASTERING_DISPLAY_COLOUR_VOLUME ||
++            type == SEI_TYPE_CONTENT_LIGHT_LEVEL_INFO) {
++            GetBitContext gb;
++            GetByteContext gbyte;
++            if (init_get_bits8(&gb, rbsp + pos, size) >= 0) {
++                bytestream2_init(&gbyte, rbsp + pos, size);
++                ff_h2645_sei_message_decode(&s->hdr_sei, type, avctx->codec_id, &gb, &gbyte, avctx);
++            }
++        }
++        pos += size;
++    }
++}
++
++static void vd2_scan_au(AVCodecContext *avctx, const uint8_t *data, int size,
++                        int *has_sps, int *is_start, int *is_rasl, int *has_vcl,
++                        int *field, unsigned *frame_num)
++{
++    VD2Context *s = avctx->priv_data;
++    const uint8_t *pos = NULL;
++    VD2Nal nal;
++
++    *has_sps = *is_start = *is_rasl = *has_vcl = *field = 0;
++    *frame_num = 0;
++    while (vd2_next_nal(data, size, &pos, &nal)) {
++        int type = vd2_nal_type(avctx, &nal);
++        if (type == (avctx->codec_id == AV_CODEC_ID_H264 ? 7 : HEVC_NAL_SPS))
++            *has_sps = 1;
++        if (type == (avctx->codec_id == AV_CODEC_ID_H264 ? H264_NAL_SEI : HEVC_NAL_SEI_PREFIX))
++            vd2_parse_hdr_sei(avctx, &nal);
++        if (vd2_nal_is_vcl(avctx, type)) {
++            /* the first slice decides */
++            *has_vcl  = 1;
++            *is_start = vd2_nal_is_start(avctx, &nal, type);
++            *is_rasl  = avctx->codec_id == AV_CODEC_ID_HEVC &&
++                        (type == HEVC_NAL_RASL_N || type == HEVC_NAL_RASL_R);
++            if (avctx->codec_id == AV_CODEC_ID_H264)
++                *field = vd2_h264_field(s, &nal, frame_num);
++            return;
++        }
++    }
++}
++
++/* ------------------------------------------------------------------------ */
++/* Software fallback                                                        */
++/* ------------------------------------------------------------------------ */
++
++static void vd2_gop_clear(VD2Context *s)
++{
++    for (int i = 0; i < s->nb_gop; i++)
++        av_packet_free(&s->gop[i]);
++    s->nb_gop    = s->gop_next = 0;
++    s->gop_bytes = 0;
++    s->gop_valid = 0;
++}
++
++/* A point the decoder can start at: 2 for IDR / IRAP, 1 for an H.264 I slice. */
++static void vd2_gop_add(VD2Context *s, const AVPacket *pkt, int is_start)
++{
++    AVPacket *ref;
++
++    if (!s->sw_fallback)
++        return;
++    /* The colour description of an SPS's VUI; without one, the container's stays. */
++    if (is_start && !(s->in_trouble && s->gop_valid)) {
++        vd2_gop_clear(s);
++        s->gop_valid = 1;
++    }
++    if (!s->gop_valid)
++        return;
++    if (s->nb_gop >= VD2_GOP_MAX_PACKETS ||
++        s->gop_bytes + pkt->size > VD2_GOP_MAX_BYTES) {
++        vd2_gop_clear(s);
++        return;
++    }
++    if (!s->gop && !(s->gop = av_calloc(VD2_GOP_MAX_PACKETS, sizeof(*s->gop))))
++        return;
++    ref = av_packet_clone(pkt);
++    if (!ref) {
++        vd2_gop_clear(s);
++        return;
++    }
++    s->gop[s->nb_gop++] = ref;
++    s->gop_bytes += pkt->size;
++}
++
++static int vd2_start_sw(AVCodecContext *avctx)
++{
++    VD2Context *s = avctx->priv_data;
++    const AVCodec *codec = avcodec_find_decoder_by_name(
++        avctx->codec_id == AV_CODEC_ID_H264 ? "h264" : "hevc");
++    AVCodecContext *sw;
++    int ret;
++
++    if (!codec)
++        return AVERROR_DECODER_NOT_FOUND;
++    if (!s->sw_frame && !(s->sw_frame = av_frame_alloc()))
++        return AVERROR(ENOMEM);
++    sw = avcodec_alloc_context3(codec);
++    if (!sw)
++        return AVERROR(ENOMEM);
++
++    sw->pkt_timebase        = avctx->pkt_timebase;
++    sw->framerate           = avctx->framerate;
++    sw->width               = avctx->width;
++    sw->height              = avctx->height;
++    sw->coded_width         = avctx->coded_width;
++    sw->coded_height        = avctx->coded_height;
++    sw->sample_aspect_ratio = avctx->sample_aspect_ratio;
++    sw->profile             = avctx->profile;
++    sw->level               = avctx->level;
++    sw->color_primaries     = avctx->color_primaries;
++    sw->color_trc           = avctx->color_trc;
++    sw->colorspace          = avctx->colorspace;
++    sw->color_range         = avctx->color_range;
++    sw->chroma_sample_location = avctx->chroma_sample_location;
++    sw->field_order         = avctx->field_order;
++    sw->flags               = avctx->flags;
++    sw->flags2              = avctx->flags2;
++    sw->thread_type         = FF_THREAD_FRAME | FF_THREAD_SLICE;
++    /* Parses parameter sets: 1 if an SPS was found, 0 if none, AVERROR(ENOSYS) if not supported. */
++    if (avctx->extradata_size > 0 &&
++        vd2_is_annexb(avctx->extradata, avctx->extradata_size)) {
++        sw->extradata = av_mallocz(avctx->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
++        if (!sw->extradata) {
++            avcodec_free_context(&sw);
++            return AVERROR(ENOMEM);
++        }
++        memcpy(sw->extradata, avctx->extradata, avctx->extradata_size);
++        sw->extradata_size = avctx->extradata_size;
++    }
++
++    ret = avcodec_open2(sw, codec, NULL);
++    if (ret < 0) {
++        av_log(avctx, AV_LOG_ERROR, "cannot open the software decoder: %s\n",
++               av_err2str(ret));
++        avcodec_free_context(&sw);
++        return ret;
++    }
++
++    av_log(avctx, AV_LOG_WARNING,
++           "the hardware decoder gave up: continuing with the software decoder "
++           "(%d threads), replaying %d access units since the last keyframe\n",
++           sw->thread_count, s->gop_valid ? s->nb_gop : 0);
++    if (!s->gop_valid)
++        vd2_gop_clear(s);
++    s->gop_next  = 0;
++    s->replay_hw = 0;
++    s->sw        = sw;
++    s->sw_eof   = 0;
++    vd2_release_hw(s);
++    return 0;
++}
++
++/* H.264 beyond 1080p at more than 30 fps is too slow in hardware: use the software decoder. */
++static int vd2_sw_output(AVCodecContext *avctx, AVFrame *src, AVFrame *frame)
++{
++    int ret;
++
++    avctx->pix_fmt    = src->format;
++    avctx->sw_pix_fmt = src->format;
++    if (src->width != avctx->width || src->height != avctx->height) {
++        ret = ff_set_dimensions(avctx, src->width, src->height);
++        if (ret < 0)
++            return ret;
++    }
++    /* In-band parameter sets: reconfigure the decoder if they need it. */
++    ret = av_frame_copy_props(frame, src);
++    if (ret >= 0)
++        ret = ff_get_buffer(avctx, frame, 0);
++    if (ret >= 0)
++        ret = av_frame_copy(frame, src);
++    if (ret < 0)
++        av_frame_unref(frame);
++    return ret;
++}
++
++static int vd2_receive_sw(AVCodecContext *avctx, AVFrame *frame)
++{
++    VD2Context *s = avctx->priv_data;
++    AVFrame *src = s->sw_frame;
++    int ret;
++
++    while (1) {
++        av_frame_unref(src);
++        ret = avcodec_receive_frame(s->sw, src);
++        if (ret >= 0) {
++            /* replayed pictures the hardware already output */
++            if (src->pts != AV_NOPTS_VALUE && s->last_pts != AV_NOPTS_VALUE &&
++                src->pts <= s->last_pts)
++                continue;
++            if (src->pts != AV_NOPTS_VALUE)
++                s->last_pts = src->pts;
++            ret = vd2_sw_output(avctx, src, frame);
++            av_frame_unref(src);
++            return ret;
++        }
++        if (ret != AVERROR(EAGAIN))
++            return ret;
++        if (s->sw_eof)
++            return AVERROR_EOF;
++
++        if (s->gop_next < s->nb_gop) {
++            AVPacket *pkt = s->gop[s->gop_next];
++            s->gop[s->gop_next++] = NULL;
++            ret = avcodec_send_packet(s->sw, pkt);
++            av_packet_free(&pkt);
++            if (s->gop_next == s->nb_gop)
++                vd2_gop_clear(s);
++        } else {
++            av_packet_unref(s->pkt);
++            ret = ff_decode_get_packet(avctx, s->pkt);
++            if (ret == AVERROR_EOF) {
++                s->sw_eof = 1;
++                ret = avcodec_send_packet(s->sw, NULL);
++            } else if (ret < 0) {
++                return ret;
++            } else {
++                ret = avcodec_send_packet(s->sw, s->pkt);
++                av_packet_unref(s->pkt);
++            }
++        }
++        /* a broken packet is the software decoder's to skip, like any */
++        if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
++            av_log(avctx, AV_LOG_VERBOSE, "software decoder: %s\n", av_err2str(ret));
++    }
++}
++
++/* ------------------------------------------------------------------------ */
++
++/* the next access unit: a kept one while replaying, else a new one */
++static int vd2_get_packet(AVCodecContext *avctx, AVPacket *pkt, int *replayed)
++{
++    VD2Context *s = avctx->priv_data;
++
++    *replayed = 0;
++    if (s->replay_hw) {
++        if (s->gop_next < s->nb_gop) {
++            *replayed = 1;
++            return av_packet_ref(pkt, s->gop[s->gop_next++]);
++        }
++        s->replay_hw = 0;
++    }
++    return ff_decode_get_packet(avctx, pkt);
++}
++
++static int vd2_receive_hw(AVCodecContext *avctx, AVFrame *frame)
++{
++    VD2Context *s = avctx->priv_data;
++    AVPacket *pkt = s->pkt;
++    int ret;
++
++    if (s->fatal)
++        return AVERROR_EXTERNAL;
++
++    while (1) {
++        int has_sps, is_start, is_rasl, has_vcl, prepend, replayed, field, second_field;
++        unsigned frame_num;
++
++        av_packet_unref(pkt);
++        ret = vd2_get_packet(avctx, pkt, &replayed);
++        if (ret == AVERROR_EOF)
++            return vd2_drain(avctx, frame);
++        if (ret < 0)
++            return ret;
++        if (!pkt->size)
++            continue;
++
++        vd2_scan_au(avctx, pkt->data, pkt->size, &has_sps, &is_start, &is_rasl, &has_vcl,
++                    &field, &frame_num);
++        if (!replayed)
++            vd2_gop_add(s, pkt, is_start);
++        if (!has_vcl)
++            continue;
++
++        if (has_sps) {
++            ret = vd2_check_ps(avctx, pkt->data, pkt->size);
++            if (ret < 0) {
++                s->fatal = 1;
++                return ret == AVERROR(ENOSYS) ? AVERROR_EXTERNAL : ret;
++            }
++        }
++
++        if (s->wait_keyframe) {
++            if (!is_start || (s->need_idr && is_start < 2)) {
++                ++s->waited;
++                if (s->sw_fallback && s->in_trouble && s->waited >= 60) {
++                    av_log(avctx, AV_LOG_ERROR,
++                           "no keyframe to restart at in %d access units; giving up\n",
++                           s->waited);
++                    s->fatal = 1;
++                    return AVERROR_EXTERNAL;
++                }
++                if (s->waited >= VD2_MAX_KEYFRAME_WAIT && !s->pictures_out) {
++                    av_log(avctx, AV_LOG_ERROR,
++                           "no keyframe in %d access units; giving up\n", s->waited);
++                    s->fatal = 1;
++                    return AVERROR_EXTERNAL;
++                }
++                continue;
++            }
++            s->wait_keyframe = 0;
++        }
++        if (s->skip_rasl) {
++            if (is_rasl)
++                continue;
++            if (!is_start)
++                s->skip_rasl = 0;
++        }
++
++        /* access unit staging buffers: the first now, the others (and larger) when needed */
++        prepend = 0;
++        if (s->need_extradata) {
++            s->need_extradata = 0;
++            prepend = !has_sps && avctx->extradata_size > 0 &&
++                      vd2_is_annexb(avctx->extradata, avctx->extradata_size);
++        }
++
++        /* the second field of a pair: its frame has the first's timestamp */
++        second_field = field && s->field_open && s->field_frame_num == frame_num &&
++                       s->field_bottom != (field == 2);
++        s->field_open      = field && !second_field;
++        s->field_frame_num = frame_num;
++        s->field_bottom    = field == 2;
++        if (second_field && !s->paff_logged) {
++            av_log(avctx, AV_LOG_VERBOSE, "field pictures: one timestamp per field pair\n");
++            s->paff_logged = 1;
++        }
++        s->submit_pts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
++        if (!second_field)
++            vd2_push_pts(s, s->submit_pts);
++
++        ret = vd2_submit(avctx, pkt->data, pkt->size, prepend, frame);
++        av_packet_unref(pkt);
++
++        if (ret == AVERROR(EAGAIN))
++            continue;     /* AU consumed, no picture yet: feed the next */
++        return ret;
++    }
++}
++
++static int vd2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
++{
++    VD2Context *s = avctx->priv_data;
++    int ret;
++
++    if (!s->sw) {
++        ret = vd2_receive_hw(avctx, frame);
++        if (!s->fatal || !s->sw_fallback)
++            return ret;
++        ret = vd2_start_sw(avctx);
++        if (ret < 0)
++            return ret;
++    }
++    return vd2_receive_sw(avctx, frame);
++}
++
++static av_cold void vd2_flush(AVCodecContext *avctx)
++{
++    VD2Context *s = avctx->priv_data;
++
++    vd2_gop_clear(s);
++    s->last_pts   = AV_NOPTS_VALUE;
++    s->replay_hw  = 0;
++    s->in_trouble = 0;
++    if (s->sw) {
++        avcodec_flush_buffers(s->sw);
++        av_packet_unref(s->pkt);
++        s->sw_eof = 0;
++        return;
++    }
++    if (s->decoder)
++        vd2_api.Reset(s->decoder);
++    av_packet_unref(s->pkt);
++    vd2_resync(s);
++    s->resyncs = 0;
++}
++
++#define OFFSET(x) offsetof(VD2Context, x)
++#define VD AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
++static const AVOption vd2_options[] = {
++    { "sw_fallback", "Continue with FFmpeg's software decoder when the hardware refuses the stream",
++      OFFSET(sw_fallback), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
++    { "resource", "Decoder: -1 the video decoder hardware, else the compute decoder; 1 compute only; 74628 (0x12384) hardware only",
++      OFFSET(resource_opt), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, INT_MAX, VD },
++    { NULL }
++};
++
++static const AVCodecHWConfigInternal *const vd2_hw_configs[] = {
++    /* system memory output (what mpv lists as videodec2-copy) */
++    HW_CONFIG_INTERNAL(NV12),
++    NULL
++};
++
++#define VD2_DEC(NAME, ID, BSFS)                                                  \
++    static const AVClass vd2_##NAME##_class = {                                  \
++        .class_name = #NAME "_videodec2",                                        \
++        .item_name  = av_default_item_name,                                      \
++        .option     = vd2_options,                                               \
++        .version    = LIBAVUTIL_VERSION_INT,                                     \
++    };                                                                           \
++    const FFCodec ff_##NAME##_videodec2_decoder = {                              \
++        .p.name         = #NAME "_videodec2",                                    \
++        CODEC_LONG_NAME(#NAME " (PlayStation libSceVideodec2)"),                 \
++        .p.type         = AVMEDIA_TYPE_VIDEO,                                    \
++        .p.id           = ID,                                                    \
++        .priv_data_size = sizeof(VD2Context),                                    \
++        .init           = vd2_init,                                              \
++        .close          = vd2_close,                                             \
++        FF_CODEC_RECEIVE_FRAME_CB(vd2_receive_frame),                            \
++        .flush          = vd2_flush,                                             \
++        .p.priv_class   = &vd2_##NAME##_class,                                   \
++        .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING |      \
++                          AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DR1,              \
++        .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP |                            \
++                          FF_CODEC_CAP_SETS_FRAME_PROPS |                        \
++                          FF_CODEC_CAP_NOT_INIT_THREADSAFE,                      \
++        .hw_configs     = vd2_hw_configs,                                        \
++        .bsfs           = BSFS,                                                  \
++        .p.wrapper_name = "videodec2",                                           \
++    };
++
++VD2_DEC(h264, AV_CODEC_ID_H264, "h264_mp4toannexb")
++VD2_DEC(hevc, AV_CODEC_ID_HEVC, "hevc_mp4toannexb")

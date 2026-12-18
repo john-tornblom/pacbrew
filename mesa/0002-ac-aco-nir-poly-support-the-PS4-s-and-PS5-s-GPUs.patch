@@ -1,0 +1,1827 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?John=20T=C3=B6rnblom?= <john.tornblom@gmail.com>
+Date: Thu, 17 Dec 2026 20:40:11 +0100
+Subject: [PATCH 2/8] ac, aco, nir, poly: support the PS4's and PS5's GPUs
+
+---
+ src/amd/addrlib/meson.build                   |   4 +-
+ src/amd/addrlib/src/core/addrswizzler.cpp     |  46 +-
+ src/amd/addrlib/src/core/addrswizzler.h       |   3 +
+ src/amd/common/ac_cmdbuf.c                    |  13 +-
+ src/amd/common/ac_cmdbuf_cp.c                 |   3 +-
+ src/amd/common/ac_debug.c                     |   2 +-
+ src/amd/common/ac_drm_fourcc.h                |   9 +-
+ src/amd/common/ac_gpu_info.c                  |  43 +-
+ src/amd/common/ac_gpu_info.h                  |  46 +-
+ src/amd/common/ac_linux_drm.h                 |  10 +-
+ src/amd/common/ac_shader_util.c               |  12 +-
+ src/amd/common/ac_shader_util.h               |   2 +-
+ src/amd/common/ac_surface.c                   |   2 +-
+ src/amd/common/meson.build                    |   2 +-
+ src/amd/common/nir/ac_nir.h                   |   6 +
+ .../nir/ac_nir_lower_intrinsics_to_args.c     |   4 +-
+ src/amd/common/nir/ac_nir_lower_ngg_mesh.c    | 409 +++++++++++++++++-
+ src/amd/compiler/aco_ir.cpp                   |   3 +
+ src/amd/compiler/aco_ir.h                     |   3 +
+ src/amd/compiler/aco_lower_to_hw_instr.cpp    |   8 +-
+ src/amd/compiler/aco_spill.cpp                |  16 +-
+ src/amd/compiler/aco_spill_preserved.cpp      |  15 +-
+ src/amd/compiler/aco_validate.cpp             |   4 +-
+ .../aco_instruction_selection.h               |   2 +-
+ .../aco_isel_helpers.cpp                      |   6 +-
+ .../instruction_selection/aco_select_nir.cpp  |  12 +-
+ .../aco_select_nir_intrinsics.cpp             |  26 +-
+ src/amd/llvm/ac_llvm_build.c                  |   2 +-
+ src/compiler/nir/nir_divergence_analysis.c    |  18 +
+ src/compiler/nir/nir_intrinsics.py            |   4 +
+ src/compiler/spirv/vtn_bindgen2.c             |   3 +-
+ src/poly/geometry.h                           |  15 +
+ src/poly/nir/poly_nir_lower_gs.c              |  42 +-
+ 33 files changed, 679 insertions(+), 116 deletions(-)
+
+diff --git a/src/amd/addrlib/meson.build b/src/amd/addrlib/meson.build
+index 4f673b4..2ec3139 100644
+--- a/src/amd/addrlib/meson.build
++++ b/src/amd/addrlib/meson.build
+@@ -48,8 +48,8 @@ files_addrlib = files(
+   'src/r800/siaddrlib.h',
+ )
+ 
+-# Skip the addrlib definition of ADDR_FASTCALL so as not to use regparm.
+-cpp_args_addrlib = ['-DADDR_FASTCALL=', '-DADDR_ALLOW_SIMD=1']
++# Skip ADDR_FASTCALL (regparm); the PS4's CPU has no AVX2, so leave out those swizzlers.
++cpp_args_addrlib = ['-DADDR_FASTCALL=', '-DADDR_ALLOW_SIMD=@0@'.format(with_radv_ps4 ? 0 : 1)]
+ 
+ if host_machine.endian() == 'little'
+   cpp_args_addrlib += '-DLITTLEENDIAN_CPU'
+diff --git a/src/amd/addrlib/src/core/addrswizzler.cpp b/src/amd/addrlib/src/core/addrswizzler.cpp
+index 19e7d21..7ade1f3 100644
+--- a/src/amd/addrlib/src/core/addrswizzler.cpp
++++ b/src/amd/addrlib/src/core/addrswizzler.cpp
+@@ -40,6 +40,8 @@ LutAddresser::LutAddresser()
+     m_sLutMask(0),
+     m_blockBits(0),
+     m_blockSize(),
++    m_microBlockSize(),
++    m_microBlocksClean(FALSE),
+     m_bpeLog2(0),
+     m_bit(),
+     m_lutData()
+@@ -100,22 +102,36 @@ void LutAddresser::InitSwizzleProps()
+         m_sLutMask |= m_bit[i].s;
+     }
+ 
+-    // Derive the microblock size from the swizzle equation.
++    // Derive the microblock size from the coordinate bits that form the swizzle equation's low 8 bits.
+     UINT_32 xMbMask = 0;
+     UINT_32 yMbMask = 0;
+     UINT_32 zMbMask = 0;
++    UINT_32 sMbMask = 0;
+     for (UINT_32 i = 0; i < 8; i++)
+     {
+         xMbMask |= m_bit[i].x;
+         yMbMask |= m_bit[i].y;
+         zMbMask |= m_bit[i].z;
++        sMbMask |= m_bit[i].s;
++    }
++    m_microBlockSize.width  = (xMbMask + 1) & ~xMbMask;
++    m_microBlockSize.height = (yMbMask + 1) & ~yMbMask;
++    m_microBlockSize.depth  = (zMbMask + 1) & ~zMbMask;
++
++    // The microblock copies need each microblock to be 256 contiguous bytes of exactly that rectangle.
++    m_microBlocksClean = (xMbMask == (m_microBlockSize.width  - 1)) &&
++                         (yMbMask == (m_microBlockSize.height - 1)) &&
++                         (zMbMask == (m_microBlockSize.depth  - 1)) &&
++                         (sMbMask == 0) &&
++                         (((m_microBlockSize.width * m_microBlockSize.height * m_microBlockSize.depth)
++                           << m_bpeLog2) == 256);
++    for (UINT_32 i = 8; i < ADDR_MAX_EQUATION_BIT; i++)
++    {
++        if ((m_bit[i].x & xMbMask) || (m_bit[i].y & yMbMask) || (m_bit[i].z & zMbMask))
++        {
++            m_microBlocksClean = FALSE;
++        }
+     }
+-    m_microBlockSize.width  = xMbMask + 1;
+-    m_microBlockSize.height = yMbMask + 1;
+-    m_microBlockSize.depth  = zMbMask + 1;
+-    ADDR_ASSERT(IsPow2(m_microBlockSize.width));
+-    ADDR_ASSERT(IsPow2(m_microBlockSize.height));
+-    ADDR_ASSERT(IsPow2(m_microBlockSize.depth));
+ 
+     // An expandX of 1 is a no-op
+     m_maxExpandX = 1;
+@@ -817,7 +833,8 @@ UnalignedCopyMemImgFunc LutAddresser::GetCopyMemImgFunc(
+     // swizzle function (they are all swizzle-agnostic beyond those 256B).
+     UINT_64 microSwKey = GetMicroSwKey(reinterpret_cast<const UINT_64*>(&m_bit[0]));
+ 
+-    if (flags.blockMemcpy)
++    // The memcpy layouts copy by microblock; without clean ones, use the element copy's layout.
++    if (flags.blockMemcpy && m_microBlocksClean)
+     {
+ #if ADDR_HAS_AVX2
+         if (CpuSupportsAvx2())
+@@ -831,7 +848,7 @@ UnalignedCopyMemImgFunc LutAddresser::GetCopyMemImgFunc(
+         }
+     }
+ 
+-    if ((pfnRet == nullptr) && flags.hybridMemcpy)
++    if ((pfnRet == nullptr) && flags.hybridMemcpy && m_microBlocksClean)
+     {
+ #if ADDR_HAS_AVX2
+         if (CpuSupportsAvx2())
+@@ -846,7 +863,7 @@ UnalignedCopyMemImgFunc LutAddresser::GetCopyMemImgFunc(
+     }
+ 
+     // If this is one of the known microswizzles and CPU support is present, use a hybrid copy that does
+-    // SIMD swizzling for aligned regions and falls back for unaligned edges.
++    // SIMD swizzling for aligned regions and falls back for unaligned edges. They copy whole microblocks.
+ #if ADDR_HAS_AVX2
+     static constexpr struct {
+         UINT_64                 microSwKey;
+@@ -868,7 +885,7 @@ UnalignedCopyMemImgFunc LutAddresser::GetCopyMemImgFunc(
+         { GetMicroSwKey(MicroSw_Z_1BPE_AVX2::MicroEq),   CopyMemImgHybrid<MicroSw_Z_1BPE_AVX2>},
+         { GetMicroSwKey(MicroSw_D_1BPE_AVX2::MicroEq),   CopyMemImgHybrid<MicroSw_D_1BPE_AVX2>}
+     };
+-    if ((pfnRet == nullptr) && CpuSupportsAvx2())
++    if ((pfnRet == nullptr) && m_microBlocksClean && CpuSupportsAvx2())
+     {
+         for (const auto& func : AvxFuncs)
+         {
+@@ -902,7 +919,7 @@ UnalignedCopyMemImgFunc LutAddresser::GetCopyMemImgFunc(
+         { GetMicroSwKey(MicroSw_Z_1BPE_NEON::MicroEq),   CopyMemImgHybrid<MicroSw_Z_1BPE_NEON>},
+         { GetMicroSwKey(MicroSw_D_1BPE_NEON::MicroEq),   CopyMemImgHybrid<MicroSw_D_1BPE_NEON>}
+     };
+-    if ((pfnRet == nullptr) && CpuSupportsNeon())
++    if ((pfnRet == nullptr) && m_microBlocksClean && CpuSupportsNeon())
+     {
+         for (const auto& func : NeonFuncs)
+         {
+@@ -949,7 +966,8 @@ UnalignedCopyMemImgFunc LutAddresser::GetCopyImgMemFunc(
+     ) const
+ {
+     UnalignedCopyMemImgFunc pfnRet = nullptr;
+-    if (flags.blockMemcpy)
++    // As for copies to images: without clean microblocks, the memcpy layout is the element copy's.
++    if (flags.blockMemcpy && m_microBlocksClean)
+     {
+ #if ADDR_HAS_AVX2
+         if (CpuSupportsAvx2())
+@@ -963,7 +981,7 @@ UnalignedCopyMemImgFunc LutAddresser::GetCopyImgMemFunc(
+         }
+     }
+ 
+-    if ((pfnRet == nullptr) && flags.hybridMemcpy)
++    if ((pfnRet == nullptr) && flags.hybridMemcpy && m_microBlocksClean)
+     {
+ #if ADDR_HAS_AVX2
+         if (CpuSupportsAvx2())
+diff --git a/src/amd/addrlib/src/core/addrswizzler.h b/src/amd/addrlib/src/core/addrswizzler.h
+index 7f61571..8ea55cf 100644
+--- a/src/amd/addrlib/src/core/addrswizzler.h
++++ b/src/amd/addrlib/src/core/addrswizzler.h
+@@ -121,6 +121,9 @@ private:
+     // The microblock size
+     ADDR_EXTENT3D m_microBlockSize;
+ 
++    // Whether each microblock is 256 contiguous bytes of exactly that rectangle.
++    BOOL_32 m_microBlocksClean;
++
+     // Number of 'x' bits at the bottom of the equation. Must be a pow2 and at least 1.
+     // This will be used as a simple optimization to batch together operations on adjacent x pixels.
+     UINT_32  m_maxExpandX;
+diff --git a/src/amd/common/ac_cmdbuf.c b/src/amd/common/ac_cmdbuf.c
+index ea67cbf..fc3c000 100644
+--- a/src/amd/common/ac_cmdbuf.c
++++ b/src/amd/common/ac_cmdbuf.c
+@@ -223,6 +223,9 @@ ac_emit_raster_config(const struct radeon_info *info, struct ac_pm4_state *pm4)
+    const unsigned num_rb = MIN2(info->max_render_backends, 16);
+    const uint64_t rb_mask = info->enabled_rb_mask;
+ 
++   if (info->has_kernel_raster_config)
++      return;
++
+    if (!rb_mask || util_bitcount64(rb_mask) >= num_rb) {
+       /* Always use the default config when all backends are enabled
+        * (or when we failed to determine the enabled backends).
+@@ -252,8 +255,16 @@ gfx6_init_graphics_preamble_state(const struct ac_preamble_state *state,
+    if (!info->has_clear_state)
+       ac_pm4_set_reg(pm4, R_028A1C_VGT_HOS_MIN_TESS_LEVEL, fui(0));
+ 
++   /* Always written: the PS4's CLEAR_STATE leaves garbage here. */
++   ac_pm4_set_reg(pm4, R_028820_PA_CL_NANINF_CNTL, 0);
++
++   /* Undocumented context registers that CLEAR_STATE leaves wrong on a PS4 Pro in NEO mode. */
++   if (info->is_ps4_neo) {
++      ac_pm4_set_reg(pm4, 0x283AC, 0xff00ff00);
++      ac_pm4_set_reg(pm4, 0x283B0, 0xff00);
++   }
++
+    if (!info->has_clear_state) {
+-      ac_pm4_set_reg(pm4, R_028820_PA_CL_NANINF_CNTL, 0);
+       ac_pm4_set_reg(pm4, R_028AC0_DB_SRESULTS_COMPARE_STATE0, 0x0);
+       ac_pm4_set_reg(pm4, R_028AC4_DB_SRESULTS_COMPARE_STATE1, 0x0);
+       ac_pm4_set_reg(pm4, R_028AC8_DB_PRELOAD_CONTROL, 0x0);
+diff --git a/src/amd/common/ac_cmdbuf_cp.c b/src/amd/common/ac_cmdbuf_cp.c
+index 18ada0a..720d80e 100644
+--- a/src/amd/common/ac_cmdbuf_cp.c
++++ b/src/amd/common/ac_cmdbuf_cp.c
+@@ -343,7 +343,8 @@ void
+ ac_emit_cp_tess_rings(struct ac_cmdbuf *cs, const struct radeon_info *info,
+                       uint64_t attr_ring_va)
+ {
+-   const uint64_t va = attr_ring_va + info->tess_offchip_ring_size;
++   const uint64_t va = info->fixed_tess_factor_ring_va ? info->fixed_tess_factor_ring_va
++                                                       : attr_ring_va + info->tess_offchip_ring_size;
+    uint32_t tf_ring_size = info->tess_factor_ring_size / 4;
+ 
+    if (info->gfx_level >= GFX11) {
+diff --git a/src/amd/common/ac_debug.c b/src/amd/common/ac_debug.c
+index 835cc9c..eaf38af 100644
+--- a/src/amd/common/ac_debug.c
++++ b/src/amd/common/ac_debug.c
+@@ -210,7 +210,7 @@ ac_get_umr_waves(const struct radeon_info *info, enum amd_ip_type ring)
+    if (ring != AMD_IP_GFX)
+       return NULL;
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && defined(HAVE_OPEN_MEMSTREAM)
+    char *data;
+    size_t size;
+    FILE *f = open_memstream(&data, &size);
+diff --git a/src/amd/common/ac_drm_fourcc.h b/src/amd/common/ac_drm_fourcc.h
+index 9ef1406..7367885 100644
+--- a/src/amd/common/ac_drm_fourcc.h
++++ b/src/amd/common/ac_drm_fourcc.h
+@@ -7,14 +7,19 @@
+ #ifndef AC_DRM_FOURCC_H
+ #define AC_DRM_FOURCC_H
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(AMD_NO_DRM)
+ #include <stdint.h>
++/* Linux headers define __u64; elsewhere it is this. */
++#if defined(__linux__)
++#include <linux/types.h>
++#else
+ typedef uint64_t __u64;
++#endif
+ #define DRM_FORMAT_MOD_VENDOR_NONE    0
+ #define DRM_FORMAT_MOD_VENDOR_AMD     0x02
+ #define DRM_FORMAT_RESERVED	      ((1ULL << 56) - 1)
+ #define fourcc_mod_code(vendor, val) \
+-	((((__u64)DRM_FORMAT_MOD_VENDOR_## vendor) << 56) | ((val) & 0x00ffffffffffffffULL))
++	((((uint64_t)DRM_FORMAT_MOD_VENDOR_## vendor) << 56) | ((val) & 0x00ffffffffffffffULL))
+ #define DRM_FORMAT_MOD_INVALID	fourcc_mod_code(NONE, DRM_FORMAT_RESERVED)
+ #define DRM_FORMAT_MOD_LINEAR	fourcc_mod_code(NONE, 0)
+ #define AMD_FMT_MOD fourcc_mod_code(AMD, 0)
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index 6e4c0b0..10f352f 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -30,7 +30,8 @@
+ #define ASICREV_IS_MI200(r)      ASICREV_IS(r, MI200)
+ #define ASICREV_IS_GFX940(r)     ASICREV_IS(r, GFX940)
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(AMD_NO_DRM)
++#include <errno.h>
+ static int drmGetCap(int fd, uint64_t capability, uint64_t *value)
+ {
+    return -EINVAL;
+@@ -42,10 +43,14 @@ static int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+ {
+    return -ENODEV;
+ }
++#ifdef _WIN32
+ static intptr_t readlink(const char *path, char *buf, size_t bufsiz)
+ {
+    return -1;
+ }
++#else
++#include <unistd.h>
++#endif
+ static char *
+ drmGetFormatModifierName(uint64_t modifier)
+ {
+@@ -239,7 +244,7 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
+ {
+    /* We use ac_compiler_info for shader cache keys, so make sure there is no padding. */
+    STATIC_ASSERT(sizeof(enum amd_gfx_level) == 4);
+-   STATIC_ASSERT(sizeof(struct ac_compiler_info) == 60);
++   STATIC_ASSERT(sizeof(struct ac_compiler_info) == 64);
+ 
+    struct ac_compiler_info *out = &info->compiler_info;
+ 
+@@ -326,6 +331,9 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
+                                info->family == CHIP_MI200 || info->family == CHIP_GFX940;
+    out->has_point_sample_accel = info->family == CHIP_STRIX1 || info->family == CHIP_STRIX_HALO ||
+                                  info->family == CHIP_KRACKAN1 || info->gfx_level == GFX11_7;
++   out->has_flat_scratch = info->gfx_level >= GFX9;
++   out->has_cs_wave_id = info->gfx_level >= GFX10_3;
++   out->has_ngg_per_prim_params = info->gfx_level >= GFX10_3;
+    out->has_fast_fma32 = info->gfx_level >= GFX9 || info->family == CHIP_TAHITI ||
+                          info->family == CHIP_HAWAII || info->family == CHIP_CARRIZO;
+    out->has_fma_mix = info->gfx_level >= GFX10 || info->family == CHIP_VEGA12 ||
+@@ -365,6 +373,7 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
+    out->has_gfx6_mrt_export_bug =
+       info->family == CHIP_TAHITI || info->family == CHIP_PITCAIRN || info->family == CHIP_VERDE;
+    out->has_vtx_format_alpha_adjust_bug = info->gfx_level <= GFX8 && info->family != CHIP_STONEY;
++   out->has_unaligned_typed_vtx_fetch = info->gfx_level >= GFX7 && info->gfx_level <= GFX9;
+ 
+    /* On GFX6-7, SMEM instructions access memory when num_records == 0 or offset >= num_records,
+     * which causes VM faults when reading a page that isn't mapped. To prevent the VM faults:
+@@ -1057,6 +1066,19 @@ void ac_fill_feature_info(struct radeon_info *info, const struct drm_amdgpu_info
+    info->r600_has_virtual_memory = true;
+ 
+    info->has_userptr = !info->is_virtio;
++   info->has_external_fd = true;
++   info->has_gpu_written_ibs = true;
++   info->has_replayable_va = true;
++   info->has_set_predication = true;
++   info->has_draw_indirect_multi = true;
++   info->has_cmask = true;
++   info->has_rgb9e5_color_target = info->gfx_level >= GFX10_3;
++   info->has_legacy_gs = info->gfx_level < GFX11;
++   info->has_dispatch_mesh_indirect = info->gfx_level >= GFX10_3;
++   info->has_perf_counters = true;
++   info->has_ps_strict_vertex_order = info->gfx_level >= GFX10_3;
++   info->has_vrs = info->gfx_level >= GFX10_3;
++   info->has_replayable_va_32bit = true;
+    info->has_syncobj = true;
+    info->has_fence_to_handle = true;
+ 
+@@ -1076,6 +1098,9 @@ void ac_fill_feature_info(struct radeon_info *info, const struct drm_amdgpu_info
+     * Enable them when these are investigated and fixed in the driver.
+     */
+    info->has_sparse = info->family >= CHIP_POLARIS10;
++   info->has_sparse_prt = info->has_sparse;
++   info->has_sparse_cpu_binds = false;
++   info->max_sparse_va_bytes = UINT64_MAX;
+    info->has_sparse_image_3d = info->gfx_level >= GFX7;
+    info->has_sparse_image_standard_3d = info->gfx_level >= GFX9;
+    info->has_sparse_unaligned_mip_size = info->gfx_level >= GFX7;
+@@ -2054,6 +2079,19 @@ void ac_print_gpu_info(FILE *f, const struct radeon_info *info, int fd)
+    fprintf(f, "Kernel & winsys capabilities:\n");
+    fprintf(f, "    drm = %i.%i.%i\n", info->drm_major, info->drm_minor, info->drm_patchlevel);
+    fprintf(f, "    has_userptr = %i\n", info->has_userptr);
++   fprintf(f, "    has_external_fd = %i\n", info->has_external_fd);
++   fprintf(f, "    has_gpu_written_ibs = %i\n", info->has_gpu_written_ibs);
++   fprintf(f, "    has_replayable_va = %i\n", info->has_replayable_va);
++   fprintf(f, "    has_set_predication = %i\n", info->has_set_predication);
++   fprintf(f, "    has_draw_indirect_multi = %i\n", info->has_draw_indirect_multi);
++   fprintf(f, "    has_cmask = %i\n", info->has_cmask);
++   fprintf(f, "    has_rgb9e5_color_target = %i\n", info->has_rgb9e5_color_target);
++   fprintf(f, "    has_legacy_gs = %i\n", info->has_legacy_gs);
++   fprintf(f, "    has_dispatch_mesh_indirect = %i\n", info->has_dispatch_mesh_indirect);
++   fprintf(f, "    has_perf_counters = %i\n", info->has_perf_counters);
++   fprintf(f, "    has_ps_strict_vertex_order = %i\n", info->has_ps_strict_vertex_order);
++   fprintf(f, "    has_vrs = %i\n", info->has_vrs);
++   fprintf(f, "    has_replayable_va_32bit = %i\n", info->has_replayable_va_32bit);
+    fprintf(f, "    has_timeline_syncobj = %u\n", info->has_timeline_syncobj);
+    fprintf(f, "    has_vm_always_valid = %u\n", info->has_vm_always_valid);
+    fprintf(f, "    has_eqaa_surface_allocator = %u\n", info->has_eqaa_surface_allocator);
+@@ -2121,6 +2159,7 @@ void ac_print_gpu_info(FILE *f, const struct radeon_info *info, int fd)
+    fprintf(f, "    smaller_tcs_workgroups = %i\n", info->compiler_info.smaller_tcs_workgroups);
+    fprintf(f, "    has_gfx6_mrt_export_bug = %i\n", info->compiler_info.has_gfx6_mrt_export_bug);
+    fprintf(f, "    has_vtx_format_alpha_adjust_bug = %i\n", info->compiler_info.has_vtx_format_alpha_adjust_bug);
++   fprintf(f, "    has_unaligned_typed_vtx_fetch = %i\n", info->compiler_info.has_unaligned_typed_vtx_fetch);
+    fprintf(f, "    has_smem_oob_access_bug = %i\n", info->compiler_info.has_smem_oob_access_bug);
+    fprintf(f, "    has_image_load_dcc_bug = %i\n", info->compiler_info.has_image_load_dcc_bug);
+    fprintf(f, "    has_ls_vgpr_init_bug = %i\n", info->compiler_info.has_ls_vgpr_init_bug);
+diff --git a/src/amd/common/ac_gpu_info.h b/src/amd/common/ac_gpu_info.h
+index 324a74a..dc83ca7 100644
+--- a/src/amd/common/ac_gpu_info.h
++++ b/src/amd/common/ac_gpu_info.h
+@@ -127,6 +127,10 @@ struct ac_compiler_info {
+    uint32_t has_sram_ecc_enabled : 1;
+    /* Whether image_sample* instructions can be either a sampler or no-sampler access.*/
+    uint32_t has_point_sample_accel : 1;
++   /* Whether shaders can set FLAT_SCRATCH, which scratch instructions need on GFX9-10.3. */
++   uint32_t has_flat_scratch : 1;
++   /* GFX10.3+: whether TG_SIZE has the index of the wave in its workgroup. */
++   uint32_t has_cs_wave_id : 1;
+    uint32_t has_fast_fma32 : 1;
+    /* Whether chips support fused v_fma_mix* instructions.
+     * Otherwise, unfused v_mad_mix* is available on GFX9.
+@@ -184,6 +188,8 @@ struct ac_compiler_info {
+    uint32_t has_gfx6_mrt_export_bug : 1;
+    /* Pre-GFX9: A bug where the alpha component of 10_10_10_2 formats is always unsigned.*/
+    uint32_t has_vtx_format_alpha_adjust_bug : 1;
++   /* GFX7-9: typed buffer loads may be unaligned (SH_MEM_CONFIG.ALIGNMENT_MODE = UNALIGNED). */
++   uint32_t has_unaligned_typed_vtx_fetch : 1;
+    /* GFX6-7: SMEM accesses memory even when it's out of bounds */
+    uint32_t has_smem_oob_access_bug : 1;
+    /* GFX10.3: WRITE_COMPRESS_ENABLE must be 0 for all image loads. */
+@@ -205,8 +211,10 @@ struct ac_compiler_info {
+    /* GFX6-GFX12, except GFX9: SMEM loads on NULL PRT page don't work. */
+    uint32_t has_smem_with_null_prt_bug : 1;
+    uint32_t has_desc_resource_level : 1;
++   /* GFX10.3+: whether NGG can export per-primitive parameters. */
++   uint32_t has_ngg_per_prim_params : 1;
+ 
+-   uint32_t reserved : 2;
++   uint32_t reserved : 31;
+ };
+ 
+ struct radeon_info {
+@@ -290,6 +298,7 @@ struct radeon_info {
+    bool has_vrs_ds_export_bug;
+    bool has_vrs_export_bug;
+    bool has_taskmesh_indirect0_bug;
++   bool has_dispatch_mesh_indirect; /* DISPATCH_MESH_INDIRECT_MULTI */
+    bool sdma_supports_sparse;      /* Whether SDMA can safely access sparse resources. */
+    bool sdma_supports_compression; /* Whether SDMA supports DCC and HTILE. */
+    bool has_set_context_pairs;
+@@ -371,6 +380,21 @@ struct radeon_info {
+    bool is_amdgpu;
+    bool is_virtio;
+    bool has_userptr;
++   /* Always present with amdgpu, but not on the PS4 or the PS5. */
++   bool has_external_fd;             /* memory and syncs can be shared as fds */
++   bool has_gpu_written_ibs;         /* the CP can run IBs written by the GPU (DGC) */
++   bool has_replayable_va;           /* buffers can be placed at a replay address */
++   bool has_replayable_va_32bit;     /* also in the 32-bit window (RT shader group handles) */
++   bool has_set_predication;         /* the CP does not hang on SET_PREDICATION */
++   bool has_draw_indirect_multi;     /* the CP does not hang on DRAW_*INDIRECT_MULTI */
++   bool has_cmask;                   /* the CB does not hang on CMASK (and FMASK) */
++   bool has_legacy_gs;               /* legacy (non-NGG) geometry shaders can run */
++   bool has_perf_counters;           /* performance counters can be used at a stable power state */
++   bool has_rgb9e5_color_target;     /* the CB renders to E5B9G9R9 */
++   bool has_ps_strict_vertex_order;  /* SPI_PS_INPUT_CNTL.ROTATE_PC_PTR works (GFX10.3+) */
++   bool has_vrs;                     /* variable rate shading (GFX10.3+) */
++   bool has_fixed_display_swizzle;   /* scanout images have to use display_swizzle_mode */
++   uint8_t display_swizzle_mode;
+    bool has_syncobj;
+    bool has_timeline_syncobj;
+    bool has_fence_to_handle;
+@@ -378,6 +402,11 @@ struct radeon_info {
+    bool has_eqaa_surface_allocator;
+    /* Sparse bindings and basic sparse features (2D image, etc.) */
+    bool has_sparse;
++   bool has_sparse_prt;          /* unbound sparse pages read zeros, as not resident */
++   bool has_sparse_cpu_binds;    /* sparse binds take effect at once, on the CPU */
++   uint64_t max_sparse_va_bytes; /* address space for sparse resources */
++   /* Queues of a compute queue family that submit to the graphics ring. */
++   uint8_t num_compute_queues_on_gfx;
+    /* 3D sparse images */
+    bool has_sparse_image_3d;
+    /* 3D sparse images with standard block shape */
+@@ -449,11 +478,21 @@ struct radeon_info {
+    bool spi_cu_en_has_effect;
+    uint32_t spi_cu_en;
+ 
++   /* The PS4 Pro in NEO mode: IA_MULTI_VGT_PARAM is a uconfig register, as on GFX9. */
++   bool is_ps4_neo;
++
+    /* Raster config. */
++   /* PA_SC_RASTER_CONFIG is set by the kernel and must not be written. */
++   bool has_kernel_raster_config;
+    uint32_t pa_sc_raster_config;
+    uint32_t pa_sc_raster_config_1;
+    uint32_t se_tile_repeat;
+ 
++   /* Ring registers owned by the system (the PS4), which ignores the driver's writes; 0 otherwise. */
++   uint32_t fixed_gs_ring_size;
++   uint64_t fixed_tess_factor_ring_va;
++   uint32_t fixed_tess_factor_ring_size;
++
+    struct {
+       uint32_t shadow_size;
+       uint32_t shadow_alignment;
+@@ -576,6 +615,11 @@ uint32_t ac_gfx103_get_cu_mask_ps(const struct radeon_info *info);
+  */
+ #define AC_MESH_SCRATCH_ENTRY_BYTES (160 * 1024)
+ 
++/* The ring in which mesh shaders that export their primitives in parts publish their outputs. */
++#define AC_MS_PUBLISH_RING_BYTES (16 * 1024 * 1024)
++#define AC_MS_PUBLISH_MAX_SLOTS 256
++#define AC_MS_PUBLISH_HEADER_BYTES (AC_MS_PUBLISH_MAX_SLOTS * 4)
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/amd/common/ac_linux_drm.h b/src/amd/common/ac_linux_drm.h
+index 3843b25..e159d13 100644
+--- a/src/amd/common/ac_linux_drm.h
++++ b/src/amd/common/ac_linux_drm.h
+@@ -9,7 +9,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(AMD_NO_DRM)
+ #include "drm-uapi/amdgpu_drm.h"
+ #include "amdgpu.h"
+ #else
+@@ -318,14 +318,14 @@ struct drm_amdgpu_userq_wait;
+ struct amdgpu_va;
+ typedef struct amdgpu_va *amdgpu_va_handle;
+ 
+-#endif /* !defined(_WIN32) */
++#endif /* !defined(_WIN32) && !defined(AMD_NO_DRM) */
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+-/* All functions are static inline stubs on Windows. */
+-#ifdef _WIN32
++/* All functions are static inline stubs without DRM. */
++#if defined(_WIN32) || defined(AMD_NO_DRM)
+ #define __U_STUB__
+ #endif
+ #include "util/u_stub.h"
+@@ -336,7 +336,7 @@ struct util_sync_provider;
+ struct radeon_info;
+ 
+ typedef union ac_drm_bo {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(AMD_NO_DRM)
+    void *abo;
+ #else
+    amdgpu_bo_handle abo;
+diff --git a/src/amd/common/ac_shader_util.c b/src/amd/common/ac_shader_util.c
+index 1d86e1a..b7a1490 100644
+--- a/src/amd/common/ac_shader_util.c
++++ b/src/amd/common/ac_shader_util.c
+@@ -505,14 +505,14 @@ ac_get_vtx_format_info(enum amd_gfx_level level, bool has_alpha_adjust_bug, enum
+  * offset is 2 for R16G16B16A16_SNORM).
+  */
+ static bool
+-is_fetch_size_safe(const enum amd_gfx_level gfx_level, const struct ac_vtx_format_info* vtx_info,
++is_fetch_size_safe(const bool unaligned_typed_fetch, const struct ac_vtx_format_info* vtx_info,
+                    const unsigned offset, const unsigned alignment, const unsigned channels)
+ {
+    if (!(vtx_info->has_hw_format & BITFIELD_BIT(channels - 1)))
+       return false;
+ 
+    unsigned vertex_byte_size = vtx_info->chan_byte_size * channels;
+-   return (gfx_level >= GFX7 && gfx_level <= GFX9) ||
++   return unaligned_typed_fetch ||
+           (offset % vertex_byte_size == 0 && MAX2(alignment, 1) % vertex_byte_size == 0);
+ }
+ 
+@@ -521,7 +521,7 @@ is_fetch_size_safe(const enum amd_gfx_level gfx_level, const struct ac_vtx_forma
+  * instructions without triggering alignment-related issues.
+  */
+ unsigned
+-ac_get_safe_fetch_size(const enum amd_gfx_level gfx_level, const struct ac_vtx_format_info* vtx_info,
++ac_get_safe_fetch_size(const bool unaligned_typed_fetch, const struct ac_vtx_format_info* vtx_info,
+                        const unsigned offset, const unsigned max_channels, const unsigned alignment,
+                        const unsigned num_channels)
+ {
+@@ -530,13 +530,13 @@ ac_get_safe_fetch_size(const enum amd_gfx_level gfx_level, const struct ac_vtx_f
+       return vtx_info->num_channels;
+ 
+    /* Early exit if the specified number of channels is fine. */
+-   if (is_fetch_size_safe(gfx_level, vtx_info, offset, alignment, num_channels))
++   if (is_fetch_size_safe(unaligned_typed_fetch, vtx_info, offset, alignment, num_channels))
+       return num_channels;
+ 
+    /* First, assume that more load instructions are worse and try using a larger data format. */
+    unsigned new_channels = num_channels + 1;
+    while (new_channels <= max_channels &&
+-          !is_fetch_size_safe(gfx_level, vtx_info, offset, alignment, new_channels)) {
++          !is_fetch_size_safe(unaligned_typed_fetch, vtx_info, offset, alignment, new_channels)) {
+       new_channels++;
+    }
+ 
+@@ -547,7 +547,7 @@ ac_get_safe_fetch_size(const enum amd_gfx_level gfx_level, const struct ac_vtx_f
+    /* Try decreasing load size (at the cost of more load instructions). */
+    new_channels = num_channels;
+    while (new_channels > 1 &&
+-          !is_fetch_size_safe(gfx_level, vtx_info, offset, alignment, new_channels)) {
++          !is_fetch_size_safe(unaligned_typed_fetch, vtx_info, offset, alignment, new_channels)) {
+       new_channels--;
+    }
+ 
+diff --git a/src/amd/common/ac_shader_util.h b/src/amd/common/ac_shader_util.h
+index 6a622c6..3b51bf3 100644
+--- a/src/amd/common/ac_shader_util.h
++++ b/src/amd/common/ac_shader_util.h
+@@ -253,7 +253,7 @@ const struct ac_vtx_format_info *ac_get_vtx_format_info(enum amd_gfx_level level
+                                                         bool has_alpha_adjust_bug,
+                                                         enum pipe_format fmt);
+ 
+-unsigned ac_get_safe_fetch_size(const enum amd_gfx_level gfx_level, const struct ac_vtx_format_info* vtx_info,
++unsigned ac_get_safe_fetch_size(const bool unaligned_typed_fetch, const struct ac_vtx_format_info* vtx_info,
+                                 const unsigned offset, const unsigned max_channels, const unsigned alignment,
+                                 const unsigned num_channels);
+ 
+diff --git a/src/amd/common/ac_surface.c b/src/amd/common/ac_surface.c
+index 9eed327..624d55c 100644
+--- a/src/amd/common/ac_surface.c
++++ b/src/amd/common/ac_surface.c
+@@ -23,7 +23,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(AMD_NO_DRM)
+ #define AMDGPU_TILING_ARRAY_MODE_SHIFT			0
+ #define AMDGPU_TILING_ARRAY_MODE_MASK			0xf
+ #define AMDGPU_TILING_PIPE_CONFIG_SHIFT			4
+diff --git a/src/amd/common/meson.build b/src/amd/common/meson.build
+index d0ff6c7..d83b22d 100644
+--- a/src/amd/common/meson.build
++++ b/src/amd/common/meson.build
+@@ -198,7 +198,7 @@ if with_gfx_compute
+   )
+ endif
+ 
+-if not with_platform_windows
++if not amd_no_drm
+   amd_common_files += files(
+     'ac_linux_drm.c',
+   )
+diff --git a/src/amd/common/nir/ac_nir.h b/src/amd/common/nir/ac_nir.h
+index 14bbd6b..147105b 100644
+--- a/src/amd/common/nir/ac_nir.h
++++ b/src/amd/common/nir/ac_nir.h
+@@ -103,6 +103,8 @@ typedef struct {
+    unsigned workgroup_size;
+    bool use_llvm;
+    bool load_grid_size_from_user_sgpr;
++   /* A GFX10.3+ compute wave's TG_SIZE has no wave ID (ac_compiler_info.has_cs_wave_id). */
++   bool no_cs_wave_id;
+ } ac_nir_lower_intrinsics_to_args_options;
+ 
+ bool ac_nir_lower_intrinsics_to_args(nir_shader *shader, const struct ac_shader_args *ac_args,
+@@ -245,6 +247,10 @@ typedef struct {
+ 
+    /* MS */
+    bool multiview;
++   /* Without per-primitive parameters, each primitive gets vertices of its own that carry its outputs. */
++   unsigned ms_prim_parts;
++   /* The first part runs the workgroup and publishes its outputs in a ring, where the other parts read them. */
++   bool ms_publish;
+ } ac_nir_lower_ngg_options;
+ 
+ bool
+diff --git a/src/amd/common/nir/ac_nir_lower_intrinsics_to_args.c b/src/amd/common/nir/ac_nir_lower_intrinsics_to_args.c
+index f51b184..dca5945 100644
+--- a/src/amd/common/nir/ac_nir_lower_intrinsics_to_args.c
++++ b/src/amd/common/nir/ac_nir_lower_intrinsics_to_args.c
+@@ -52,11 +52,11 @@ load_subgroup_id_lowered(lower_intrinsics_to_args_state *s, nir_builder *b)
+          assert(!s->options->use_llvm);
+          nir_def *ttmp8 = nir_load_ttmp_register_wg_div_amd(b, .base = 8);
+          return nir_ubfe_imm(b, ttmp8, 25, 5);
+-      } else if (s->options->gfx_level >= GFX10_3) {
++      } else if (s->options->gfx_level >= GFX10_3 && !s->options->no_cs_wave_id) {
+          assert(s->args->tg_size.used);
+          return ac_nir_unpack_arg_wg_div(b, s->args, s->args->tg_size, 20, 5);
+       } else {
+-         /* GFX6-10 don't actually support a wave id, but we can
++         /* GFX6-10 (and GFX10.3 GPUs without it) don't actually support a wave id, but we can
+           * use the ordered id because ORDERED_APPEND_* is set to
+           * zero in the compute dispatch initiator.
+           */
+diff --git a/src/amd/common/nir/ac_nir_lower_ngg_mesh.c b/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
+index ef332e8..77a46d7 100644
+--- a/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
++++ b/src/amd/common/nir/ac_nir_lower_ngg_mesh.c
+@@ -122,8 +122,28 @@ typedef struct
+ 
+    const uint8_t *vs_output_param_offset;
+    bool has_param_exports;
++
++   /* See ms_prim_parts: the primitives of a part, and the part this hardware workgroup exports. */
++   unsigned prim_parts;
++   unsigned part_prims;
++   nir_def *part;
++
++   /* See ms_publish: the ring slot's header is t * parts when free for turn t, and then counts up. */
++   bool publish;
++   unsigned publish_slots;
++   unsigned slot_bytes;
++   unsigned slot_lds_bytes;
++   unsigned slot_scratch_offset;
++   nir_def *header_addr;
++   nir_def *slot_addr;
++   nir_def *free_value;
++   /* No later workgroup of the draw packet takes this slot. */
++   nir_def *last_turn;
+ } lower_ngg_ms_state;
+ 
++/* A published slot: the counts, then the LDS outputs, then the scratch ones. */
++#define MS_PUBLISH_COUNTS_BYTES 16
++
+ static void
+ ms_store_prim_indices(nir_builder *b,
+                       nir_intrinsic_instr *intrin,
+@@ -314,6 +334,11 @@ ms_store_arrayed_output(nir_builder *b,
+       nir_store_shared(b, store_val, addr, .base = const_off,
+                      .write_mask = write_mask, .align_mul = 16,
+                      .align_offset = const_off % 16);
++   } else if (out_mode == ms_out_mode_scratch_ring && s->publish) {
++      nir_def *offset = nir_iadd_imm(b, addr, s->slot_scratch_offset + const_off);
++      nir_build_store_global(b, store_val, nir_iadd(b, s->slot_addr, nir_u2u64(b, offset)),
++                             .write_mask = write_mask, .align_mul = 16, .align_offset = const_off % 16,
++                             .access = ACCESS_COHERENT);
+    } else if (out_mode == ms_out_mode_scratch_ring) {
+       nir_def *ring = nir_load_ring_mesh_scratch_amd(b);
+       nir_def *off = nir_load_ring_mesh_scratch_offset_amd(b);
+@@ -421,6 +446,11 @@ ms_load_arrayed_output(nir_builder *b,
+       return nir_load_shared(b, num_components, load_bit_size, addr, .align_mul = 16,
+                              .align_offset = (component_offset * 4) % 16,
+                              .base = const_off);
++   } else if (out_mode == ms_out_mode_scratch_ring && s->publish) {
++      nir_def *offset = nir_iadd_imm(b, addr, s->slot_scratch_offset + const_off);
++      return nir_build_load_global(b, num_components, load_bit_size,
++                                   nir_iadd(b, s->slot_addr, nir_u2u64(b, offset)), .align_mul = 16,
++                                   .align_offset = const_off % 16, .access = ACCESS_COHERENT);
+    } else if (out_mode == ms_out_mode_scratch_ring) {
+       nir_def *ring = nir_load_ring_mesh_scratch_amd(b);
+       nir_def *off = nir_load_ring_mesh_scratch_offset_amd(b);
+@@ -485,7 +515,7 @@ update_ms_barrier(nir_builder *b,
+     */
+    unsigned mem_modes = nir_intrinsic_memory_modes(intrin);
+    if (mem_modes & nir_var_shader_out)
+-      mem_modes |= nir_var_mem_shared;
++      mem_modes |= nir_var_mem_shared | (s->publish ? nir_var_mem_global : 0);
+    else
+       return NULL;
+ 
+@@ -588,14 +618,27 @@ ms_create_same_invocation_vars(nir_builder *b, lower_ngg_ms_state *s)
+    }
+ }
+ 
++/* The launch index of this hardware workgroup: the API workgroup's, and the part it exports. */
++static void
++ms_set_workgroup_index(nir_builder *b, nir_def *launch_index, lower_ngg_ms_state *s)
++{
++   if (s->prim_parts > 1) {
++      s->workgroup_index = nir_udiv_imm(b, launch_index, s->prim_parts);
++      s->part = nir_umod_imm(b, launch_index, s->prim_parts);
++   } else {
++      s->workgroup_index = launch_index;
++   }
++}
++
+ static void
+ ms_emit_legacy_workgroup_index(nir_builder *b, lower_ngg_ms_state *s)
+ {
+    /* Workgroup ID should have been lowered to workgroup index. */
+    assert(!BITSET_TEST(b->shader->info.system_values_read, SYSTEM_VALUE_WORKGROUP_ID));
+ 
+-   /* No need to do anything if the shader doesn't use the workgroup index. */
+-   if (!BITSET_TEST(b->shader->info.system_values_read, SYSTEM_VALUE_WORKGROUP_INDEX))
++   /* Nothing to do if the shader doesn't use the workgroup index and exports its primitives at once. */
++   if (!BITSET_TEST(b->shader->info.system_values_read, SYSTEM_VALUE_WORKGROUP_INDEX) &&
++       s->prim_parts <= 1)
+       return;
+ 
+    b->cursor = nir_before_impl(b->impl);
+@@ -611,9 +654,9 @@ ms_emit_legacy_workgroup_index(nir_builder *b, lower_ngg_ms_state *s)
+     */
+    nir_def *workgroup_index = nir_load_vertex_id_zero_base(b);
+ 
+-   if (s->api_workgroup_size <= s->wave_size) {
++   if (s->api_workgroup_size <= s->wave_size && s->hw_workgroup_size <= s->wave_size) {
+       /* API workgroup is small, so we don't need to use LDS. */
+-      s->workgroup_index = nir_read_first_invocation(b, workgroup_index);
++      ms_set_workgroup_index(b, nir_read_first_invocation(b, workgroup_index), s);
+       return;
+    }
+ 
+@@ -650,7 +693,25 @@ ms_emit_legacy_workgroup_index(nir_builder *b, lower_ngg_ms_state *s)
+    nir_pop_if(b, if_elected);
+ 
+    workgroup_index = nir_if_phi(b, workgroup_index, dont_care);
+-   s->workgroup_index = nir_read_first_invocation(b, workgroup_index);
++   ms_set_workgroup_index(b, nir_read_first_invocation(b, workgroup_index), s);
++}
++
++/* This part's primitives of num_prm: at most part_prims from its first. */
++static nir_def *
++ms_part_prims(nir_builder *b, nir_def *num_prm, lower_ngg_ms_state *s)
++{
++   nir_def *first = nir_imul_imm(b, s->part, s->part_prims);
++   return nir_umin(b, nir_usub_sat(b, num_prm, first), nir_imm_int(b, s->part_prims));
++}
++
++static void
++ms_alloc_vertices_and_primitives(nir_builder *b, nir_def *num_vtx, nir_def *num_prm, lower_ngg_ms_state *s)
++{
++   if (s->prim_parts) {
++      num_prm = ms_part_prims(b, num_prm, s);
++      num_vtx = nir_imul_imm(b, num_prm, s->vertices_per_prim);
++   }
++   ac_nir_ngg_alloc_vertices_and_primitives(b, num_vtx, num_prm, false);
+ }
+ 
+ static void
+@@ -673,7 +734,7 @@ set_ms_final_output_counts(nir_builder *b,
+ 
+    if (s->hw_workgroup_size <= s->wave_size) {
+       /* Single-wave mesh shader workgroup. */
+-      ac_nir_ngg_alloc_vertices_and_primitives(b, num_vtx, num_prm, false);
++      ms_alloc_vertices_and_primitives(b, num_vtx, num_prm, s);
+       return;
+    }
+ 
+@@ -691,7 +752,7 @@ set_ms_final_output_counts(nir_builder *b,
+        * allocating space for vertices/primitives.
+        */
+       nir_if *if_wave_0 = nir_push_if(b, nir_ieq_imm(b, nir_load_subgroup_id(b), 0));
+-      ac_nir_ngg_alloc_vertices_and_primitives(b, num_vtx, num_prm, false);
++      ms_alloc_vertices_and_primitives(b, num_vtx, num_prm, s);
+       nir_pop_if(b, if_wave_0);
+       return;
+    }
+@@ -716,7 +777,7 @@ set_ms_final_output_counts(nir_builder *b,
+                             .memory_semantics = NIR_MEMORY_ACQ_REL,
+                             .memory_modes = nir_var_mem_shared);
+ 
+-      ac_nir_ngg_alloc_vertices_and_primitives(b, num_vtx, num_prm, false);
++      ms_alloc_vertices_and_primitives(b, num_vtx, num_prm, s);
+    }
+    nir_push_else(b, if_wave_0);
+    {
+@@ -1008,6 +1069,215 @@ emit_ms_outputs(nir_builder *b, nir_def *invocation_index, nir_def *row_start,
+    }
+ }
+ 
++/* See ms_prim_parts: hardware vertex i is corner i % vertices_per_prim of primitive i / vertices_per_prim. */
++static void
++emit_ms_part_outputs(nir_builder *b, nir_def *invocation_index, nir_def *num_vtx, nir_def *num_prm,
++                     uint64_t per_vertex_outputs, uint64_t per_primitive_outputs, lower_ngg_ms_state *s)
++{
++   const unsigned vpp = s->vertices_per_prim;
++   nir_def *part_first = nir_imul_imm(b, s->part, s->part_prims);
++   nir_def *hw_prims = ms_part_prims(b, num_prm, s);
++   nir_def *hw_vertices = nir_imul_imm(b, hw_prims, vpp);
++
++   /* Layer and viewport go with the position, per vertex now. */
++   const uint64_t prim_pos_outputs = (per_primitive_outputs & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)) |
++                                     (s->insert_layer_output ? VARYING_BIT_LAYER : 0);
++
++   nir_if *if_vertex = nir_push_if(b, nir_ult(b, invocation_index, hw_vertices));
++   {
++      nir_def *prim = nir_iadd(b, part_first, nir_udiv_imm(b, invocation_index, vpp));
++      nir_def *corner = nir_umod_imm(b, invocation_index, vpp);
++      nir_def *index_addr = nir_iadd(b, nir_imul_imm(b, prim, vpp), corner);
++      nir_def *vertex = nir_u2u32(b, nir_load_shared(b, 1, 8, index_addr, .base = s->layout.lds.indices_addr));
++      vertex = nir_umin(b, vertex, nir_iadd_imm(b, num_vtx, -1u));
++
++      ms_emit_arrayed_outputs(b, vertex, per_vertex_outputs, s);
++      ms_emit_arrayed_outputs(b, prim, per_primitive_outputs, s);
++      if (s->insert_layer_output) {
++         s->out.outputs[VARYING_SLOT_LAYER][0] = nir_load_view_index(b);
++         s->out.infos[VARYING_SLOT_LAYER].as_sysval_mask |= 1;
++      }
++
++      ac_nir_export_position(b, s->ac->gfx_level, s->options->export_clipdist_mask, false, false,
++                             !s->has_param_exports, false,
++                             s->per_vertex_outputs | VARYING_BIT_POS | prim_pos_outputs, &s->out, NULL);
++      if (s->has_param_exports)
++         ac_nir_export_parameters(b, s->vs_output_param_offset, per_vertex_outputs | per_primitive_outputs, 0,
++                                  &s->out);
++   }
++   nir_pop_if(b, if_vertex);
++
++   nir_if *if_primitive = nir_push_if(b, nir_ult(b, invocation_index, hw_prims));
++   {
++      nir_def *prim = nir_iadd(b, part_first, invocation_index);
++      nir_def *cull_flag = NULL;
++      if (s->uses_cull_flags) {
++         nir_def *flag = nir_load_shared(b, 1, 8, nir_imul_imm(b, prim, vpp), .base = s->layout.lds.cull_flags_addr);
++         cull_flag = nir_i2b(b, nir_u2u32(b, flag));
++      }
++      nir_def *indices[3];
++      for (unsigned c = 0; c < vpp; ++c)
++         indices[c] = nir_iadd_imm(b, nir_imul_imm(b, invocation_index, vpp), c);
++      ac_nir_export_primitive(b, ac_nir_pack_ngg_prim_exp_arg(b, vpp, indices, cull_flag, s->ac->gfx_level), NULL);
++   }
++   nir_pop_if(b, if_primitive);
++}
++
++/* See ms_publish. */
++static void
++ms_publish_find_slot(nir_builder *b, lower_ngg_ms_state *s)
++{
++   nir_def *workgroup = nir_iadd(b, nir_load_ms_publish_first_workgroup_amd(b), nir_u2u64(b, s->workgroup_index));
++   nir_def *ring = nir_load_ms_publish_ring_amd(b);
++
++   nir_def *slot = nir_u2u32(b, nir_iand_imm(b, workgroup, s->publish_slots - 1));
++   nir_def *turn = nir_u2u32(b, nir_ushr_imm(b, workgroup, util_logbase2(s->publish_slots)));
++
++   /* The header wraps at 32 bits, and is only compared by difference. */
++   s->free_value = nir_imul_imm(b, turn, s->prim_parts);
++   s->last_turn = nir_uge(b, nir_imm_int64(b, s->publish_slots),
++                          nir_isub(b, nir_load_ms_publish_workgroups_amd(b), workgroup));
++   s->header_addr = nir_iadd(b, ring, nir_u2u64(b, nir_imul_imm(b, slot, 4)));
++   s->slot_addr = nir_iadd(b, ring, nir_u2u64(b, nir_iadd_imm(b, nir_imul_imm(b, slot, s->slot_bytes),
++                                                             AC_MS_PUBLISH_HEADER_BYTES)));
++}
++
++/* The workgroup's first invocation waits until the slot's header is within count of first. */
++static void
++ms_publish_wait(nir_builder *b, nir_def *first, unsigned count, lower_ngg_ms_state *s)
++{
++   nir_if *if_first = nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
++   {
++      nir_loop *loop = nir_push_loop(b);
++      {
++         nir_def *header = nir_build_load_global(b, 1, 32, s->header_addr, .align_mul = 4,
++                                                 .access = ACCESS_COHERENT | ACCESS_VOLATILE);
++         nir_break_if(b, nir_ult_imm(b, nir_isub(b, header, first), count));
++         ac_nir_sleep(b, 64);
++      }
++      nir_pop_loop(b, loop);
++   }
++   nir_pop_if(b, if_first);
++
++   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_DEVICE,
++               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_global | nir_var_mem_shared);
++}
++
++/* The LDS outputs to the slot or back, 16 bytes an invocation at a time. */
++static void
++ms_publish_copy_lds(nir_builder *b, bool to_slot, lower_ngg_ms_state *s)
++{
++   const unsigned chunks = s->slot_lds_bytes / 16;
++   if (!chunks)
++      return;
++
++   nir_variable *chunk_var = nir_local_variable_create(b->impl, glsl_uint_type(), "ms_publish_chunk");
++   nir_store_var(b, chunk_var, nir_load_local_invocation_index(b), 0x1);
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *chunk = nir_load_var(b, chunk_var);
++      nir_break_if(b, nir_uge_imm(b, chunk, chunks));
++
++      nir_def *lds_offset = nir_imul_imm(b, chunk, 16);
++      nir_def *addr = nir_iadd(b, s->slot_addr, nir_u2u64(b, nir_iadd_imm(b, lds_offset, MS_PUBLISH_COUNTS_BYTES)));
++      if (to_slot) {
++         nir_def *data = nir_load_shared(b, 4, 32, lds_offset, .base = s->layout.lds.vtx_attr.addr, .align_mul = 16);
++         nir_build_store_global(b, data, addr, .align_mul = 16, .access = ACCESS_COHERENT);
++      } else {
++         nir_def *data = nir_build_load_global(b, 4, 32, addr, .align_mul = 16, .access = ACCESS_COHERENT);
++         nir_store_shared(b, data, lds_offset, .base = s->layout.lds.vtx_attr.addr, .align_mul = 16);
++      }
++
++      nir_store_var(b, chunk_var, nir_iadd_imm(b, chunk, s->hw_workgroup_size), 0x1);
++   }
++   nir_pop_loop(b, loop);
++}
++
++/* The first part publishes its outputs, the others wait for them and take them as their own. */
++static void
++ms_publish_outputs(nir_builder *b, lower_ngg_ms_state *s)
++{
++   nir_if *if_first_part = nir_push_if(b, nir_ieq_imm(b, s->part, 0));
++   {
++      ms_publish_copy_lds(b, true, s);
++
++      /* The first invocation has the counts, whether or not they are uniform. */
++      nir_if *if_first = nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
++      {
++         nir_def *counts = nir_vec2(b, nir_load_var(b, s->primitive_count_var), nir_load_var(b, s->vertex_count_var));
++         nir_build_store_global(b, counts, s->slot_addr, .align_mul = 16, .access = ACCESS_COHERENT);
++      }
++      nir_pop_if(b, if_first);
++
++      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_DEVICE,
++                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_global);
++
++      if_first = nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
++      {
++         nir_global_atomic(b, 32, s->header_addr, nir_iadd_imm(b, s->free_value, 1),
++                           .atomic_op = nir_atomic_op_xchg);
++      }
++      nir_pop_if(b, if_first);
++   }
++   nir_push_else(b, if_first_part);
++   {
++      ms_publish_wait(b, nir_iadd_imm(b, s->free_value, 1), s->prim_parts - 1, s);
++      ms_publish_copy_lds(b, false, s);
++
++      nir_def *counts = nir_build_load_global(b, 2, 32, s->slot_addr, .align_mul = 16, .access = ACCESS_COHERENT);
++      nir_store_var(b, s->primitive_count_var, nir_read_first_invocation(b, nir_channel(b, counts, 0)), 0x1);
++      nir_store_var(b, s->vertex_count_var, nir_read_first_invocation(b, nir_channel(b, counts, 1)), 0x1);
++
++      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
++                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
++   }
++   nir_pop_if(b, if_first_part);
++}
++
++/* A later part done with the slot adds one to its header. */
++static void
++ms_publish_release(nir_builder *b, lower_ngg_ms_state *s)
++{
++   nir_if *if_later_part = nir_push_if(b, nir_ine_imm(b, s->part, 0));
++   {
++      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_DEVICE,
++                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_global);
++
++      nir_if *if_first = nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
++      {
++         nir_def *header = nir_global_atomic(b, 32, s->header_addr, nir_imm_int(b, 1), .atomic_op = nir_atomic_op_iadd);
++         nir_def *last_reader = nir_ieq(b, header, nir_iadd_imm(b, s->free_value, s->prim_parts - 1));
++         nir_if *if_zero = nir_push_if(b, nir_iand(b, last_reader, s->last_turn));
++         {
++            nir_global_atomic(b, 32, s->header_addr, nir_imm_int(b, 0), .atomic_op = nir_atomic_op_xchg);
++         }
++         nir_pop_if(b, if_zero);
++      }
++      nir_pop_if(b, if_first);
++   }
++   nir_pop_if(b, if_later_part);
++}
++
++/* The API workgroup runs in the first part only, once it has the slot. */
++static void
++ms_publish_first_part_runs(nir_builder *b, lower_ngg_ms_state *s)
++{
++   nir_cf_list body;
++   nir_cf_extract(&body, b->cursor, nir_after_impl(b->impl));
++   b->cursor = nir_after_impl(b->impl);
++
++   ms_publish_find_slot(b, s);
++
++   nir_if *if_first_part = nir_push_if(b, nir_ieq_imm(b, s->part, 0));
++   {
++      ms_publish_wait(b, s->free_value, 1, s);
++      nir_cf_reinsert(&body, b->cursor);
++      b->cursor = nir_after_cf_list(&if_first_part->then_list);
++   }
++   nir_pop_if(b, if_first_part);
++}
++
+ static void
+ emit_ms_finale(nir_builder *b, lower_ngg_ms_state *s)
+ {
+@@ -1016,7 +1286,11 @@ emit_ms_finale(nir_builder *b, lower_ngg_ms_state *s)
+    b->cursor = nir_after_block(last_block);
+ 
+    nir_barrier(b, .execution_scope=SCOPE_WORKGROUP, .memory_scope=SCOPE_WORKGROUP,
+-                         .memory_semantics=NIR_MEMORY_ACQ_REL, .memory_modes=nir_var_shader_out|nir_var_mem_shared);
++                         .memory_semantics=NIR_MEMORY_ACQ_REL,
++                         .memory_modes=nir_var_shader_out|nir_var_mem_shared|(s->publish ? nir_var_mem_global : 0));
++
++   if (s->publish)
++      ms_publish_outputs(b, s);
+ 
+    nir_def *num_prm;
+    nir_def *num_vtx;
+@@ -1051,6 +1325,14 @@ emit_ms_finale(nir_builder *b, lower_ngg_ms_state *s)
+       per_primitive_outputs |= VARYING_BIT_LAYER;
+    }
+ 
++   if (s->prim_parts) {
++      emit_ms_part_outputs(b, invocation_index, num_vtx, num_prm, per_vertex_outputs,
++                           s->per_primitive_outputs & ~SPECIAL_MS_OUT_MASK, s);
++      if (s->publish)
++         ms_publish_release(b, s);
++      return;
++   }
++
+    const bool has_special_param_exports =
+       (per_vertex_outputs & MS_VERT_ARG_EXP_MASK) ||
+       (per_primitive_outputs & MS_PRIM_ARG_EXP_MASK);
+@@ -1358,6 +1640,74 @@ ms_calculate_output_layout(const struct ac_compiler_info *info, unsigned api_sha
+    return l;
+ }
+ 
++/* What only the first part may do: memory writes and atomics outside the workgroup, and query counters. */
++static bool
++ms_is_part_side_effect(nir_intrinsic_instr *intrin)
++{
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_store_ssbo:
++   case nir_intrinsic_store_global:
++   case nir_intrinsic_store_global_amd:
++   case nir_intrinsic_store_buffer_amd:
++   case nir_intrinsic_ssbo_atomic:
++   case nir_intrinsic_ssbo_atomic_swap:
++   case nir_intrinsic_global_atomic:
++   case nir_intrinsic_global_atomic_swap:
++   case nir_intrinsic_global_atomic_amd:
++   case nir_intrinsic_global_atomic_swap_amd:
++   case nir_intrinsic_image_store:
++   case nir_intrinsic_image_deref_store:
++   case nir_intrinsic_bindless_image_store:
++   case nir_intrinsic_image_atomic:
++   case nir_intrinsic_image_atomic_swap:
++   case nir_intrinsic_image_deref_atomic:
++   case nir_intrinsic_image_deref_atomic_swap:
++   case nir_intrinsic_bindless_image_atomic:
++   case nir_intrinsic_bindless_image_atomic_swap:
++   case nir_intrinsic_atomic_add_gen_prim_count_amd:
++   case nir_intrinsic_atomic_add_shader_invocation_count_amd:
++      return true;
++   case nir_intrinsic_store_deref:
++   case nir_intrinsic_deref_atomic:
++   case nir_intrinsic_deref_atomic_swap:
++      return nir_deref_mode_may_be(nir_src_as_deref(intrin->src[0]),
++                                   nir_var_mem_ssbo | nir_var_mem_global | nir_var_image);
++   default:
++      return false;
++   }
++}
++
++/* With ms_publish only the first part runs the workgroup, so only the finale's query counter remains. */
++static void
++ms_confine_side_effects_to_first_part(nir_shader *shader, lower_ngg_ms_state *s)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
++   nir_builder b = nir_builder_create(impl);
++
++   nir_foreach_block_safe(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic || !ms_is_part_side_effect(nir_instr_as_intrinsic(instr)))
++            continue;
++         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++         if (s->publish && intrin->intrinsic != nir_intrinsic_atomic_add_gen_prim_count_amd)
++            continue;
++
++         b.cursor = nir_before_instr(instr);
++         nir_if *if_first = nir_push_if(&b, nir_ieq_imm(&b, s->part, 0));
++         nir_instr_remove(instr);
++         nir_builder_instr_insert(&b, instr);
++         nir_pop_if(&b, if_first);
++
++         if (nir_intrinsic_infos[intrin->intrinsic].has_dest && !nir_def_is_unused(&intrin->def)) {
++            nir_def *value = nir_if_phi(&b, &intrin->def, nir_undef(&b, intrin->def.num_components,
++                                                                 intrin->def.bit_size));
++            nir_def_rewrite_uses_after(&intrin->def, value);
++         }
++      }
++   }
++   nir_progress(true, impl, nir_metadata_none);
++}
++
+ bool
+ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *options,
+                       bool *out_needs_scratch_ring)
+@@ -1380,12 +1730,33 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
+    unsigned max_vertices = shader->info.mesh.max_vertices_out;
+    unsigned max_primitives = shader->info.mesh.max_primitives_out;
+ 
++   /* Vertices of their own per primitive are built from any API vertex and primitive. */
++   const unsigned prim_parts = options->ms_prim_parts;
++   assert(!prim_parts || options->compiler_info->gfx_level < GFX11);
++   if (prim_parts)
++      cross_invocation_access = ~0ull;
++
+    ms_out_mem_layout layout = ms_calculate_output_layout(
+       options->compiler_info, shader->info.shared_size, per_vertex_outputs, per_primitive_outputs,
+       cross_invocation_access, max_vertices, max_primitives, vertices_per_prim);
+ 
++   /* Published outputs: the LDS ones are copied 16 bytes at a time, the scratch ring's go to the slot. */
++   const bool publish = options->ms_publish && prim_parts > 1;
++   unsigned slot_lds_bytes = 0, slot_scratch_offset = 0, slot_bytes = 0, publish_slots = 0;
++   if (publish) {
++      layout.lds.total_size = align(layout.lds.total_size, 16);
++      assert(layout.lds.total_size <= 32 * 1024);
++      slot_lds_bytes = layout.lds.total_size - layout.lds.vtx_attr.addr;
++      slot_scratch_offset = MS_PUBLISH_COUNTS_BYTES + slot_lds_bytes;
++      const unsigned scratch_bytes =
++         layout.scratch_ring.prm_attr.addr + util_bitcount64(layout.scratch_ring.prm_attr.mask) * max_primitives * 16;
++      slot_bytes = align(slot_scratch_offset + scratch_bytes, 256);
++      publish_slots = MIN2(AC_MS_PUBLISH_MAX_SLOTS,
++                           1u << util_logbase2((AC_MS_PUBLISH_RING_BYTES - AC_MS_PUBLISH_HEADER_BYTES) / slot_bytes));
++   }
++
+    shader->info.shared_size = layout.lds.total_size;
+-   *out_needs_scratch_ring = layout.scratch_ring.vtx_attr.mask || layout.scratch_ring.prm_attr.mask;
++   *out_needs_scratch_ring = !publish && (layout.scratch_ring.vtx_attr.mask || layout.scratch_ring.prm_attr.mask);
+ 
+    /* The workgroup size that is specified by the API shader may be different
+     * from the size of the workgroup that actually runs on the HW, due to the
+@@ -1422,6 +1793,13 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
+       .output_counts_workgroup_uniform = true,
+       .vs_output_param_offset = options->vs_output_param_offset,
+       .has_param_exports = options->has_param_exports,
++      .prim_parts = prim_parts,
++      .part_prims = prim_parts ? DIV_ROUND_UP(max_primitives, prim_parts) : 0,
++      .publish = publish,
++      .publish_slots = publish_slots,
++      .slot_bytes = slot_bytes,
++      .slot_lds_bytes = slot_lds_bytes,
++      .slot_scratch_offset = slot_scratch_offset,
+    };
+ 
+    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+@@ -1438,12 +1816,21 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
+    handle_smaller_ms_api_workgroup(b, &state);
+    if (!fast_launch_2)
+       ms_emit_legacy_workgroup_index(b, &state);
++   if (!state.part) {
++      b->cursor = nir_before_impl(impl);
++      state.part = nir_imm_int(b, 0);
++   }
++   if (state.publish)
++      ms_publish_first_part_runs(b, &state);
+    ms_create_same_invocation_vars(b, &state);
+ 
+    lower_ms_intrinsics(shader, &state);
+ 
+    emit_ms_finale(b, &state);
+ 
++   if (prim_parts > 1)
++      ms_confine_side_effects_to_first_part(shader, &state);
++
+    /* Take care of metadata and validation before calling other passes */
+    nir_progress(true, impl, nir_metadata_none);
+    nir_validate_shader(shader, "after emitting NGG MS");
+diff --git a/src/amd/compiler/aco_ir.cpp b/src/amd/compiler/aco_ir.cpp
+index 1955bf7..544726c 100644
+--- a/src/amd/compiler/aco_ir.cpp
++++ b/src/amd/compiler/aco_ir.cpp
+@@ -113,6 +113,8 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
+ 
+    program->dev.sram_ecc_enabled = options->compiler_info->has_sram_ecc_enabled;
+    program->dev.has_point_sample_accel = options->compiler_info->has_point_sample_accel;
++   program->dev.mubuf_scratch = program->gfx_level < GFX9 ||
++                                (program->gfx_level <= GFX10_3 && !options->compiler_info->has_flat_scratch);
+    program->dev.has_gfx6_mrt_export_bug = options->compiler_info->has_gfx6_mrt_export_bug;
+ 
+    program->dev.has_fast_fma32 = options->compiler_info->has_fast_fma32;
+@@ -122,6 +124,7 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
+    program->dev.has_mad32 = options->compiler_info->has_mad32;
+ 
+    program->dev.has_desc_resource_level = options->compiler_info->has_desc_resource_level;
++   program->dev.has_unaligned_typed_vtx_fetch = options->compiler_info->has_unaligned_typed_vtx_fetch;
+ 
+    if (program->gfx_level >= GFX12) {
+       program->dev.scratch_global_offset_min = -8388608;
+diff --git a/src/amd/compiler/aco_ir.h b/src/amd/compiler/aco_ir.h
+index 4082a95..7cd9ab3 100644
+--- a/src/amd/compiler/aco_ir.h
++++ b/src/amd/compiler/aco_ir.h
+@@ -2303,8 +2303,11 @@ struct DeviceInfo {
+    bool xnack_enabled = false;
+    bool sram_ecc_enabled = false;
+    bool has_point_sample_accel = false;
++   /* Scratch goes through buffer instructions with a scratch resource, not scratch_*. */
++   bool mubuf_scratch = false;
+    bool has_gfx6_mrt_export_bug = false;
+    bool has_desc_resource_level = false;
++   bool has_unaligned_typed_vtx_fetch = false;
+ 
+    int32_t scratch_global_offset_min;
+    int32_t scratch_global_offset_max;
+diff --git a/src/amd/compiler/aco_lower_to_hw_instr.cpp b/src/amd/compiler/aco_lower_to_hw_instr.cpp
+index 337e296..f68ee1a 100644
+--- a/src/amd/compiler/aco_lower_to_hw_instr.cpp
++++ b/src/amd/compiler/aco_lower_to_hw_instr.cpp
+@@ -2929,7 +2929,7 @@ lower_to_hw_instr(Program* program)
+                   ctx.program->config->scratch_bytes_per_wave / ctx.program->wave_size;
+                unsigned scratch_param_size = instr->operands[0].constantValue();
+                unsigned callee_stack_start = caller_stack_size + scratch_param_size;
+-               if (ctx.program->gfx_level < GFX9)
++               if (ctx.program->dev.mubuf_scratch)
+                   callee_stack_start *= ctx.program->wave_size;
+                if (instr->operands.size() < 2)
+                   bld.sop1(aco_opcode::s_mov_b32, instr->definitions[0],
+@@ -2975,14 +2975,14 @@ lower_to_hw_instr(Program* program)
+             unsigned extra_param_count = 2;
+             PhysReg stack_reg = instr->operands[0].physReg();
+             unsigned scratch_size = ctx.program->config->scratch_bytes_per_wave;
+-            if (ctx.program->gfx_level >= GFX9)
++            if (!ctx.program->dev.mubuf_scratch)
+                scratch_size /= ctx.program->wave_size;
+ 
+             if (instr->operands[1].constantValue() || scratch_size) {
+                bld.sop2(aco_opcode::s_add_u32, Definition(stack_reg, s1), Definition(scc, s1),
+                         Operand(stack_reg, s1),
+                         Operand::c32(instr->operands[1].constantValue() + scratch_size));
+-               if (program->gfx_level < GFX9) {
++               if (program->dev.mubuf_scratch) {
+                   /* The callee's VGPR spill buffer resource needs to be based at the
+                    * start of callee scratch.
+                    */
+@@ -2999,7 +2999,7 @@ lower_to_hw_instr(Program* program)
+                bld.sop2(aco_opcode::s_sub_u32, Definition(stack_reg, s1), Definition(scc, s1),
+                         Operand(stack_reg, s1),
+                         Operand::c32(instr->operands[1].constantValue() + scratch_size));
+-               if (program->gfx_level < GFX9) {
++               if (program->dev.mubuf_scratch) {
+                   PhysReg rsrc_dword1 = stack_reg.advance(4);
+                   bld.sop2(aco_opcode::s_subb_u32, Definition(rsrc_dword1, s1), Definition(scc, s1),
+                            Operand(rsrc_dword1, s1), Operand::c32(0), Operand(scc, s1));
+diff --git a/src/amd/compiler/aco_spill.cpp b/src/amd/compiler/aco_spill.cpp
+index 3e238f1..123d49c 100644
+--- a/src/amd/compiler/aco_spill.cpp
++++ b/src/amd/compiler/aco_spill.cpp
+@@ -1225,7 +1225,7 @@ setup_vgpr_spill_reload(spill_ctx& ctx, Block& block,
+    uint32_t scratch_size = ctx.program->config->scratch_bytes_per_wave / ctx.program->wave_size;
+ 
+    uint32_t offset_range;
+-   if (ctx.program->gfx_level >= GFX9) {
++   if (!ctx.program->dev.mubuf_scratch) {
+       offset_range =
+          ctx.program->dev.scratch_global_offset_max - ctx.program->dev.scratch_global_offset_min;
+    } else {
+@@ -1243,7 +1243,7 @@ setup_vgpr_spill_reload(spill_ctx& ctx, Block& block,
+    unsigned bld_block = block.index;
+    if (block.kind & block_kind_top_level) {
+       rsrc_bld.reset(&instructions);
+-   } else if (ctx.scratch_rsrc == Temp() && (!overflow || ctx.program->gfx_level < GFX9)) {
++   } else if (ctx.scratch_rsrc == Temp() && (!overflow || ctx.program->dev.mubuf_scratch)) {
+       Block* tl_block = nullptr;
+       for (int i = block.index; i >= 0; i--) {
+          if (ctx.program->blocks[i].kind & block_kind_contains_call)
+@@ -1281,7 +1281,7 @@ setup_vgpr_spill_reload(spill_ctx& ctx, Block& block,
+       offset_bld.reset(&instructions);
+ 
+    *offset = spill_slot * 4;
+-   if (ctx.program->gfx_level >= GFX9) {
++   if (!ctx.program->dev.mubuf_scratch) {
+       *offset += ctx.program->dev.scratch_global_offset_min;
+ 
+       if (ctx.scratch_rsrc == Temp() || overflow) {
+@@ -1396,7 +1396,7 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
+          if (i < lds_slots) {
+             bld.ds(aco_opcode::ds_write_addtid_b32, bld.m0(ctx.lds_m0_zero), elem, lds_offset);
+             lds_offset += workgroup_size * 4;
+-         } else if (ctx.program->gfx_level >= GFX9) {
++         } else if (!ctx.program->dev.mubuf_scratch) {
+             bld.scratch(aco_opcode::scratch_store_dword, Operand(v1), ctx.scratch_rsrc, elem,
+                         offset, memory_sync_info(storage_vgpr_spill, semantic_private));
+             offset += 4;
+@@ -1410,7 +1410,7 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
+       }
+    } else if (lds_slots) {
+       bld.ds(aco_opcode::ds_write_addtid_b32, bld.m0(ctx.lds_m0_zero), temp, lds_offset);
+-   } else if (ctx.program->gfx_level >= GFX9) {
++   } else if (!ctx.program->dev.mubuf_scratch) {
+       bld.scratch(aco_opcode::scratch_store_dword, Operand(v1), ctx.scratch_rsrc, temp, offset,
+                   memory_sync_info(storage_vgpr_spill, semantic_private));
+    } else {
+@@ -1460,7 +1460,7 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
+             bld.ds(aco_opcode::ds_read_addtid_b32, Definition(tmp), bld.m0(ctx.lds_m0_zero),
+                    lds_offset);
+             lds_offset += workgroup_size * 4;
+-         } else if (ctx.program->gfx_level >= GFX9) {
++         } else if (!ctx.program->dev.mubuf_scratch) {
+             bld.scratch(aco_opcode::scratch_load_dword, Definition(tmp), Operand(v1),
+                         ctx.scratch_rsrc, offset,
+                         memory_sync_info(storage_vgpr_spill, semantic_private));
+@@ -1477,7 +1477,7 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
+       bld.insert(vec);
+    } else if (lds_slots) {
+       bld.ds(aco_opcode::ds_read_addtid_b32, def, bld.m0(ctx.lds_m0_zero), lds_offset);
+-   } else if (ctx.program->gfx_level >= GFX9) {
++   } else if (!ctx.program->dev.mubuf_scratch) {
+       bld.scratch(aco_opcode::scratch_load_dword, def, Operand(v1), ctx.scratch_rsrc, offset,
+                   memory_sync_info(storage_vgpr_spill, semantic_private));
+    } else {
+@@ -1916,7 +1916,7 @@ spill(Program* program)
+       extra_vgprs = DIV_ROUND_UP(sgpr_spills * 2, program->wave_size) + 1;
+    /* add extra SGPRs required for spilling VGPRs */
+    if (demand.vgpr + extra_vgprs > limit.vgpr || program->max_call_spills.vgpr) {
+-      if (program->gfx_level >= GFX9)
++      if (!program->dev.mubuf_scratch)
+          extra_sgprs =
+             program->stack_ptr.id() ? 2 : 1; /* SADDR + scc for stack pointer additions */
+       else
+diff --git a/src/amd/compiler/aco_spill_preserved.cpp b/src/amd/compiler/aco_spill_preserved.cpp
+index 80fa7a6..396dc94 100644
+--- a/src/amd/compiler/aco_spill_preserved.cpp
++++ b/src/amd/compiler/aco_spill_preserved.cpp
+@@ -188,12 +188,12 @@ emit_vgpr_spills_reloads(spill_preserved_ctx& ctx, Builder& bld,
+    if (overflow) {
+       spill_stack_base = first_spill_offset;
+ 
+-      if (ctx.program->gfx_level < GFX9)
++      if (ctx.program->dev.mubuf_scratch)
+          first_spill_offset *= ctx.program->wave_size;
+ 
+       bld.sop2(aco_opcode::s_addc_u32, Definition(stack_reg, s1), Definition(scc, s1),
+                Operand(stack_reg, s1), Operand::c32(first_spill_offset), Operand(scc, s1));
+-      if (ctx.program->gfx_level < GFX9)
++      if (ctx.program->dev.mubuf_scratch)
+          bld.sop2(aco_opcode::s_addc_u32, Definition(stack_reg.advance(4), s1), Definition(scc, s1),
+                   Operand(stack_reg.advance(4), s1), Operand::c32(0), Operand(scc, s1));
+       bld.sopc(aco_opcode::s_bitcmp1_b32, Definition(scc, s1), Operand(stack_reg, s1),
+@@ -202,7 +202,7 @@ emit_vgpr_spills_reloads(spill_preserved_ctx& ctx, Builder& bld,
+    }
+ 
+    for (const auto& spill : spills) {
+-      if (ctx.program->gfx_level >= GFX9) {
++      if (!ctx.program->dev.mubuf_scratch) {
+          if (reload)
+             bld.scratch(aco_opcode::scratch_load_dword, Definition(spill.first, linear ? lv1 : v1),
+                         Operand(v1), Operand(stack_reg, s1), spill.second - spill_stack_base,
+@@ -232,9 +232,10 @@ emit_vgpr_spills_reloads(spill_preserved_ctx& ctx, Builder& bld,
+    if (overflow) {
+       bld.sop2(aco_opcode::s_addc_u32, Definition(stack_reg, s1), Definition(scc, s1),
+                Operand(stack_reg, s1), Operand::c32(-first_spill_offset), Operand(scc, s1));
+-      if (ctx.program->gfx_level < GFX9)
+-         bld.sop2(aco_opcode::s_subb_u32, Definition(stack_reg.advance(4), s1), Definition(scc, s1),
+-                  Operand(stack_reg.advance(4), s1), Operand::c32(0), Operand(scc, s1));
++      /* Adding the negative offset carries when nothing was borrowed: the high word takes -1 plus the carry. */
++      if (ctx.program->dev.mubuf_scratch)
++         bld.sop2(aco_opcode::s_addc_u32, Definition(stack_reg.advance(4), s1), Definition(scc, s1),
++                  Operand(stack_reg.advance(4), s1), Operand::c32(-1u), Operand(scc, s1));
+       bld.sopc(aco_opcode::s_bitcmp1_b32, Definition(scc, s1), Operand(stack_reg, s1),
+                Operand::c32(0));
+       bld.sop1(aco_opcode::s_bitset0_b32, Definition(stack_reg, s1), Operand::c32(0),
+@@ -537,7 +538,7 @@ emit_call_spills(spill_preserved_ctx& ctx)
+             Builder bld(ctx.program, &spill_instructions);
+ 
+             PhysReg stack_reg = instr->operands[0].physReg();
+-            if (ctx.program->gfx_level < GFX9)
++            if (ctx.program->dev.mubuf_scratch)
+                scratch_offset *= ctx.program->wave_size;
+ 
+             emit_vgpr_spills_reloads(ctx, bld, spills, stack_reg, false, true);
+diff --git a/src/amd/compiler/aco_validate.cpp b/src/amd/compiler/aco_validate.cpp
+index 45f99fb..d7cbe95 100644
+--- a/src/amd/compiler/aco_validate.cpp
++++ b/src/amd/compiler/aco_validate.cpp
+@@ -1041,8 +1041,8 @@ validate_ir(Program* program)
+                   "The first definition of a call instruction must be the return address",
+                   instr.get());
+ 
+-            /* On gfx6-8 the stack pointer is part of the scratch resource descriptor */
+-            if (program->gfx_level >= GFX9) {
++            /* With buffer scratch the stack pointer is part of the scratch resource descriptor. */
++            if (!program->dev.mubuf_scratch) {
+                check(instr->operands[0].regClass() == s1,
+                      "The first operand of a call instruction must be the stack pointer",
+                      instr.get());
+diff --git a/src/amd/compiler/instruction_selection/aco_instruction_selection.h b/src/amd/compiler/instruction_selection/aco_instruction_selection.h
+index 6b21a3e..4a4ff1c 100644
+--- a/src/amd/compiler/instruction_selection/aco_instruction_selection.h
++++ b/src/amd/compiler/instruction_selection/aco_instruction_selection.h
+@@ -312,7 +312,7 @@ ABI nir_abi_to_aco(unsigned nir_abi_mask);
+ param_assignment_hints get_ahit_isec_param_hints(const struct callee_info& traversal_info,
+                                                  bool uses_descriptor_heap);
+ 
+-struct callee_info get_callee_info(amd_gfx_level gfx_level, unsigned wave_size, const ABI& abi,
++struct callee_info get_callee_info(bool mubuf_scratch, unsigned wave_size, const ABI& abi,
+                                    unsigned param_count, const nir_parameter* parameters,
+                                    Program* program, RegisterDemand reg_limit,
+                                    const param_assignment_hints& param_hints = {});
+diff --git a/src/amd/compiler/instruction_selection/aco_isel_helpers.cpp b/src/amd/compiler/instruction_selection/aco_isel_helpers.cpp
+index 251fc15..5f21dd2 100644
+--- a/src/amd/compiler/instruction_selection/aco_isel_helpers.cpp
++++ b/src/amd/compiler/instruction_selection/aco_isel_helpers.cpp
+@@ -797,7 +797,7 @@ add_startpgm(struct isel_context* ctx, bool is_callee)
+ 
+    /* epilog has no scratch */
+    if (ctx->args->scratch_offset.used) {
+-      if (ctx->program->gfx_level < GFX9) {
++      if (ctx->program->dev.mubuf_scratch) {
+          /* Stash these in the program so that they can be accessed later when
+           * handling spilling.
+           */
+@@ -1132,7 +1132,7 @@ find_param_regs(Program* program, const ABI& abi, callee_info& info,
+ }
+ 
+ struct callee_info
+-get_callee_info(amd_gfx_level gfx_level, unsigned wave_size, const ABI& abi, unsigned param_count,
++get_callee_info(bool mubuf_scratch, unsigned wave_size, const ABI& abi, unsigned param_count,
+                 const nir_parameter* parameters, Program* program, RegisterDemand reg_limit,
+                 const param_assignment_hints& param_hints)
+ {
+@@ -1159,7 +1159,7 @@ get_callee_info(amd_gfx_level gfx_level, unsigned wave_size, const ABI& abi, uns
+    return_def_info.force_reg = true;
+    assignment_infos.push_back(return_def_info);
+ 
+-   if (gfx_level >= GFX9) {
++   if (!mubuf_scratch) {
+       Temp stack_ptr = program ? program->allocateTmp(s1) : Temp();
+       Definition stack_def = Definition(stack_ptr);
+       info.stack_ptr = {};
+diff --git a/src/amd/compiler/instruction_selection/aco_select_nir.cpp b/src/amd/compiler/instruction_selection/aco_select_nir.cpp
+index a12f44c..bf1f757 100644
+--- a/src/amd/compiler/instruction_selection/aco_select_nir.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir.cpp
+@@ -760,7 +760,7 @@ visit_call(isel_context* ctx, nir_call_instr* instr)
+    RegisterDemand limit = get_addr_regs_from_waves(ctx->program, ctx->program->min_waves);
+ 
+    struct callee_info info =
+-      get_callee_info(ctx->program->gfx_level, ctx->program->wave_size, abi,
++      get_callee_info(ctx->program->dev.mubuf_scratch, ctx->program->wave_size, abi,
+                       instr->callee->num_params, instr->callee->params, nullptr, limit, hints);
+    std::vector<parameter_info> return_infos;
+ 
+@@ -778,7 +778,7 @@ visit_call(isel_context* ctx, nir_call_instr* instr)
+     */
+ 
+    Temp stack_ptr, param_stack_ptr;
+-   if (ctx->program->is_callee && ctx->program->gfx_level >= GFX9) {
++   if (ctx->program->is_callee && !ctx->program->dev.mubuf_scratch) {
+       param_stack_ptr = bld.pseudo(aco_opcode::p_callee_stack_ptr, bld.def(s1), bld.def(s1, scc),
+                                    Operand::c32(info.scratch_param_size),
+                                    Operand(ctx->callee_info.stack_ptr.def.getTemp()));
+@@ -801,7 +801,7 @@ visit_call(isel_context* ctx, nir_call_instr* instr)
+    unsigned extra_param_count = 2;
+ 
+    unsigned param_size = info.scratch_param_size;
+-   if (ctx->program->gfx_level < GFX9)
++   if (ctx->program->dev.mubuf_scratch)
+       param_size *= ctx->program->wave_size;
+ 
+    assert(info.param_infos[0].is_reg);
+@@ -809,7 +809,7 @@ visit_call(isel_context* ctx, nir_call_instr* instr)
+                                                 info.reg_param_count + extra_param_count,
+                                                 info.reg_discardable_param_count + extra_def_count);
+    call_instr->call().abi = abi;
+-   if (ctx->program->gfx_level >= GFX9) {
++   if (!ctx->program->dev.mubuf_scratch) {
+       call_instr->operands[0] = Operand(stack_ptr, info.stack_ptr.def.physReg());
+    } else {
+       call_instr->operands[0] = Operand(load_scratch_resource(ctx->program, bld, ctx->program->private_segment_buffers.size() - 1, true));
+@@ -1387,7 +1387,7 @@ select_program_rt(isel_context& ctx, unsigned shader_count, struct nir_shader* c
+       if (nir_abi == ACO_NIR_CALL_ABI_AHIT_ISEC) {
+          assert(traversal_function);
+          callee_info traversal_info = get_callee_info(
+-            ctx.program->gfx_level, ctx.program->wave_size, rtTraversalABI,
++            ctx.program->dev.mubuf_scratch, ctx.program->wave_size, rtTraversalABI,
+             traversal_function->num_params, traversal_function->params, NULL, limit);
+          callee_hints =
+             get_ahit_isec_param_hints(traversal_info, ctx.program->info.descriptor_heap);
+@@ -1396,7 +1396,7 @@ select_program_rt(isel_context& ctx, unsigned shader_count, struct nir_shader* c
+       /* TODO: callable abi? */
+       ctx.callee_abi = nir_abi_to_aco(impl->function->driver_attributes);
+       ctx.program->callee_abi = ctx.callee_abi;
+-      ctx.callee_info = get_callee_info(ctx.program->gfx_level, ctx.program->wave_size,
++      ctx.callee_info = get_callee_info(ctx.program->dev.mubuf_scratch, ctx.program->wave_size,
+                                         ctx.callee_abi, impl->function->num_params,
+                                         impl->function->params, ctx.program, limit, callee_hints);
+       ctx.program->is_callee = true;
+diff --git a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+index e36562d..6c346e2 100644
+--- a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+@@ -1304,8 +1304,8 @@ mtbuf_load_callback(Builder& bld, const LoadEmitInfo& info, unsigned bytes_neede
+    /* Calculate maximum number of components loaded according to alignment. */
+    unsigned max_fetched_components = bytes_needed / info.component_size;
+    max_fetched_components =
+-      ac_get_safe_fetch_size(bld.program->gfx_level, vtx_info, info.const_offset, max_components,
+-                             alignment, max_fetched_components);
++      ac_get_safe_fetch_size(bld.program->dev.has_unaligned_typed_vtx_fetch, vtx_info, info.const_offset,
++                             max_components, alignment, max_fetched_components);
+    const unsigned fetch_fmt = vtx_info->hw_format[max_fetched_components - 1];
+    /* Adjust bytes needed in case we need to do a smaller load due to alignment.
+     * If a larger format is selected, it's still OK to load a smaller amount from it.
+@@ -3282,10 +3282,10 @@ visit_load_scratch(isel_context* ctx, nir_intrinsic_instr* instr)
+    info.align_mul = nir_intrinsic_align_mul(instr);
+    info.align_offset = nir_intrinsic_align_offset(instr);
+    info.cache = get_cache_flags(ctx, ACCESS_IS_SWIZZLED_AMD, ac_access_type_load);
+-   info.swizzle_component_size = ctx->program->gfx_level <= GFX8 ? 4 : 0;
++   info.swizzle_component_size = ctx->program->dev.mubuf_scratch ? 4 : 0;
+    info.sync = memory_sync_info(storage_scratch, semantic_private);
+    info.disable_wqm = nir_intrinsic_access(instr) & ACCESS_SKIP_HELPERS;
+-   if (ctx->program->gfx_level >= GFX9) {
++   if (!ctx->program->dev.mubuf_scratch) {
+       if (nir_src_is_const(instr->src[0])) {
+          info.const_offset = nir_src_as_uint(instr->src[0]);
+          if (ctx->program->stack_ptr.id())
+@@ -3329,12 +3329,12 @@ visit_store_scratch(isel_context* ctx, nir_intrinsic_instr* instr)
+    unsigned write_count = 0;
+    Temp write_datas[32];
+    unsigned offsets[32];
+-   unsigned swizzle_component_size = ctx->program->gfx_level <= GFX8 ? 4 : 16;
++   unsigned swizzle_component_size = ctx->program->dev.mubuf_scratch ? 4 : 16;
+    split_buffer_store(ctx, nir_intrinsic_align_mul(instr), nir_intrinsic_align_offset(instr), false,
+                       RegType::vgpr, data, writemask, swizzle_component_size, &write_count,
+                       write_datas, offsets);
+ 
+-   if (ctx->program->gfx_level >= GFX9) {
++   if (!ctx->program->dev.mubuf_scratch) {
+       uint32_t max = ctx->program->dev.scratch_global_offset_max + 1;
+       offset = nir_src_is_const(instr->src[1]) ? Temp(0, s1) : offset;
+       uint32_t base_const_offset =
+@@ -3890,9 +3890,9 @@ load_scratch_param(isel_context* ctx, Builder& bld, const parameter_info& param,
+    info.align_mul = 4;
+    info.align_offset = 0;
+    info.cache = get_cache_flags(ctx, ACCESS_IS_SWIZZLED_AMD, ac_access_type_load);
+-   info.swizzle_component_size = ctx->program->gfx_level <= GFX8 ? 4 : 0;
++   info.swizzle_component_size = ctx->program->dev.mubuf_scratch ? 4 : 0;
+    info.sync = memory_sync_info(storage_scratch, semantic_private);
+-   if (ctx->program->gfx_level >= GFX9) {
++   if (!ctx->program->dev.mubuf_scratch) {
+       if (const_offset < ctx->program->dev.scratch_global_offset_min) {
+          stack_ptr = bld.sop2(aco_opcode::s_add_u32, bld.def(s1), bld.def(s1, scc),
+                               stack_ptr == Temp() ? Operand::c32(0) : Operand(stack_ptr),
+@@ -3927,12 +3927,12 @@ store_scratch_param(isel_context* ctx, Builder& bld, const parameter_info& param
+    unsigned write_count = 0;
+    Temp write_datas[32];
+    unsigned offsets[32];
+-   unsigned swizzle_component_size = ctx->program->gfx_level <= GFX8 ? 4 : 16;
++   unsigned swizzle_component_size = ctx->program->dev.mubuf_scratch ? 4 : 16;
+    split_buffer_store(ctx, 4, 0, false, RegType::vgpr, as_vgpr(ctx, data),
+                       u_bit_consecutive(0, byte_size), swizzle_component_size, &write_count,
+                       write_datas, offsets);
+ 
+-   if (ctx->program->gfx_level < GFX9) {
++   if (ctx->program->dev.mubuf_scratch) {
+       Temp scratch_rsrc = load_scratch_resource(
+          ctx->program, bld, ctx->program->private_segment_buffers.size() - 1, true);
+       for (unsigned i = 0; i < write_count; i++) {
+@@ -5032,7 +5032,7 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
+                   Operand(info.return_info[index_in_return_params].def.getTemp()));
+       } else {
+          Temp stack_ptr;
+-         if (ctx->callee_info.stack_ptr.is_reg && ctx->program->gfx_level >= GFX9)
++         if (ctx->callee_info.stack_ptr.is_reg && !ctx->program->dev.mubuf_scratch)
+             stack_ptr = bld.pseudo(aco_opcode::p_callee_stack_ptr, bld.def(s1), bld.def(s1, scc),
+                                    Operand::c32(info.scratch_param_size),
+                                    Operand(ctx->callee_info.stack_ptr.def.getTemp()));
+@@ -5055,7 +5055,7 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
+             ctx->allocated_vec.emplace(dst.id(), vec_it->second);
+       } else {
+          Temp stack_ptr = Temp();
+-         if (ctx->callee_info.stack_ptr.is_reg && ctx->program->gfx_level >= GFX9)
++         if (ctx->callee_info.stack_ptr.is_reg && !ctx->program->dev.mubuf_scratch)
+             stack_ptr = ctx->callee_info.stack_ptr.def.getTemp();
+          load_scratch_param(ctx, bld, param, stack_ptr, ctx->callee_info.scratch_param_size, dst);
+       }
+@@ -5074,7 +5074,7 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
+                               : bld.as_uniform(get_ssa_temp(ctx, instr->src[0].ssa)));
+       } else {
+          Temp stack_ptr = Temp();
+-         if (ctx->callee_info.stack_ptr.is_reg && ctx->program->gfx_level >= GFX9)
++         if (ctx->callee_info.stack_ptr.is_reg && !ctx->program->dev.mubuf_scratch)
+             stack_ptr = ctx->callee_info.stack_ptr.def.getTemp();
+          store_scratch_param(ctx, bld, param, stack_ptr, ctx->callee_info.scratch_param_size,
+                              get_ssa_temp(ctx, instr->src[0].ssa));
+diff --git a/src/amd/llvm/ac_llvm_build.c b/src/amd/llvm/ac_llvm_build.c
+index 1bc26e0..7e45b2e 100644
+--- a/src/amd/llvm/ac_llvm_build.c
++++ b/src/amd/llvm/ac_llvm_build.c
+@@ -1093,7 +1093,7 @@ LLVMValueRef ac_build_safe_tbuffer_load(struct ac_llvm_context *ctx, LLVMValueRe
+       const unsigned fetch_alignment = fetch_align_offset ? 1 << (ffs(fetch_align_offset) - 1) : align_mul;
+ 
+       fetch_num_channels =
+-         ac_get_safe_fetch_size(ctx->gfx_level, vtx_info, fetch_const_offset,
++         ac_get_safe_fetch_size(ctx->info->has_unaligned_typed_vtx_fetch, vtx_info, fetch_const_offset,
+                                 max_channels - i, fetch_alignment, num_channels - i);
+       const unsigned fetch_format = vtx_info->hw_format[fetch_num_channels - 1];
+       LLVMValueRef fetch_voffset =
+diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
+index 28d930a..8712e7a 100644
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -285,6 +285,9 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+    case nir_intrinsic_load_ring_tess_offchip_offset_amd:
+    case nir_intrinsic_load_ring_mesh_scratch_amd:
+    case nir_intrinsic_load_ring_mesh_scratch_offset_amd:
++   case nir_intrinsic_load_ms_publish_ring_amd:
++   case nir_intrinsic_load_ms_publish_first_workgroup_amd:
++   case nir_intrinsic_load_ms_publish_workgroups_amd:
+    case nir_intrinsic_load_ring_esgs_amd:
+    case nir_intrinsic_load_ring_es2gs_offset_amd:
+    case nir_intrinsic_load_ring_task_draw_amd:
+@@ -344,6 +347,17 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+    case nir_intrinsic_load_alpha_reference_amd:
+    case nir_intrinsic_load_barycentric_optimize_amd:
+    case nir_intrinsic_load_poly_line_smooth_enabled:
++   /* poly's per-draw parameters (src/poly): the same for every invocation. */
++   case nir_intrinsic_load_vertex_param_buffer_poly:
++   case nir_intrinsic_load_geometry_param_buffer_poly:
++   case nir_intrinsic_load_tess_param_buffer_poly:
++   case nir_intrinsic_load_ro_sink_address_poly:
++   case nir_intrinsic_load_stat_query_address_poly:
++   case nir_intrinsic_load_input_topology_poly:
++   case nir_intrinsic_load_index_size_poly:
++   case nir_intrinsic_load_vs_outputs_poly:
++   case nir_intrinsic_load_provoking_last:
++   case nir_intrinsic_load_flat_mask:
+    case nir_intrinsic_load_rasterization_primitive_amd:
+    case nir_intrinsic_unit_test_uniform_input:
+    case nir_intrinsic_load_debug_log_desc_amd:
+@@ -487,6 +501,10 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+       if (options & nir_divergence_across_subgroups)
+          is_divergent = true;
+       break;
++   case nir_intrinsic_ro_to_rw_poly:
++      /* The same address, writable. */
++      is_divergent = src_divergent(instr->src[0], state);
++      break;
+    case nir_intrinsic_load_input_vertex:
+       is_divergent = src_divergent(instr->src[1], state);
+       assert(stage == MESA_SHADER_FRAGMENT);
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index aaa18f7..d5f723f 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -2011,6 +2011,10 @@ system_value("ring_task_payload_amd", 4)
+ # Address of the mesh shader scratch ring (used for excess mesh shader outputs)
+ system_value("ring_mesh_scratch_amd", 4)
+ system_value("ring_mesh_scratch_offset_amd", 1)
++# A mesh shader's published outputs (ac_nir_lower_ngg_options.ms_publish).
++system_value("ms_publish_ring_amd", 1, bit_sizes=[64])
++system_value("ms_publish_first_workgroup_amd", 1, bit_sizes=[64])
++system_value("ms_publish_workgroups_amd", 1, bit_sizes=[64])
+ # Pointer into the draw and payload rings
+ system_value("task_ring_entry_amd", 1)
+ # Descriptor where NGG attributes are stored on GFX11.
+diff --git a/src/compiler/spirv/vtn_bindgen2.c b/src/compiler/spirv/vtn_bindgen2.c
+index 6838a23..47dac7a 100644
+--- a/src/compiler/spirv/vtn_bindgen2.c
++++ b/src/compiler/spirv/vtn_bindgen2.c
+@@ -233,8 +233,9 @@ compile(void *memctx, const uint32_t *spirv, size_t spirv_size)
+    bool scratch_lowered = false;
+    NIR_PASS(scratch_lowered, nir, nir_lower_scratch_to_var);
+    if (scratch_lowered) {
++      /* Only small arrays. */
+       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+-               nir_var_function_temp, ~0);
++               nir_var_function_temp, 16);
+    }
+ 
+    /* Prune derefs/variables late, since scratch lowering leaves dead
+diff --git a/src/poly/geometry.h b/src/poly/geometry.h
+index b732add..748ab7c 100644
+--- a/src/poly/geometry.h
++++ b/src/poly/geometry.h
+@@ -121,6 +121,20 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B)
+ {
+    size_B = align(size_B, 16);
+ 
++#ifdef POLY_HEAP_GUARD
++   /* For drivers without abort: what does not fit gets the guard past the heap's end. */
++   uint bottom = heap->bottom;
++   if (bottom <= heap->size && size_B <= heap->size - bottom) {
++      uint offs =
++         atomic_fetch_add((volatile atomic_uint *)(&heap->bottom), size_B);
++      if (offs <= heap->size && size_B <= heap->size - offs)
++         return offs;
++   } else {
++      atomic_fetch_max((volatile atomic_uint *)(&heap->bottom),
++                       heap->size + 16);
++   }
++   return heap->size;
++#else
+    uint offs =
+       atomic_fetch_add((volatile atomic_uint *)(&heap->bottom), size_B);
+ 
+@@ -134,6 +148,7 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B)
+    }
+ 
+    return offs;
++#endif
+ }
+ 
+ static inline global void *
+diff --git a/src/poly/nir/poly_nir_lower_gs.c b/src/poly/nir/poly_nir_lower_gs.c
+index e13f4cd..4efb8a2 100644
+--- a/src/poly/nir/poly_nir_lower_gs.c
++++ b/src/poly/nir/poly_nir_lower_gs.c
+@@ -1348,16 +1348,18 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
+    else
+       *gs_count = NULL;
+ 
+-   /* Strip stores and atomics */
+-   do {
+-      progress = false;
+-      NIR_PASS(progress, gs, nir_shader_intrinsics_pass,
+-               strip_side_effect_from_main, nir_metadata_control_flow,
+-               (void *)true);
+-
+-      NIR_PASS(progress, gs, nir_opt_dce);
+-      NIR_PASS(progress, gs, nir_opt_dead_cf);
+-   } while (progress);
++   /* Strip stores and atomics if the count shader performs them. */
++   if (*gs_count) {
++      do {
++         progress = false;
++         NIR_PASS(progress, gs, nir_shader_intrinsics_pass,
++                  strip_side_effect_from_main, nir_metadata_control_flow,
++                  (void *)true);
++
++         NIR_PASS(progress, gs, nir_opt_dce);
++         NIR_PASS(progress, gs, nir_opt_dead_cf);
++      } while (progress);
++   }
+ 
+    NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_gs_instr,
+             nir_metadata_none, &gs_state);
+@@ -1381,15 +1383,17 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
+    } while (progress);
+ 
+    /* Strip remaining atomics, but not stores - since those are from us */
+-   do {
+-      progress = false;
+-      NIR_PASS(progress, gs, nir_shader_intrinsics_pass,
+-               strip_side_effect_from_main, nir_metadata_control_flow,
+-               (void *)false);
+-
+-      NIR_PASS(progress, gs, nir_opt_dce);
+-      NIR_PASS(progress, gs, nir_opt_dead_cf);
+-   } while (progress);
++   if (*gs_count) {
++      do {
++         progress = false;
++         NIR_PASS(progress, gs, nir_shader_intrinsics_pass,
++                  strip_side_effect_from_main, nir_metadata_control_flow,
++                  (void *)false);
++
++         NIR_PASS(progress, gs, nir_opt_dce);
++         NIR_PASS(progress, gs, nir_opt_dead_cf);
++      } while (progress);
++   }
+ 
+    /* All those variables we created should've gone away by now */
+    NIR_PASS(_, gs, nir_remove_dead_variables, nir_var_function_temp, NULL);

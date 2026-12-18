@@ -1,0 +1,37 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-libsmb2
+pkgver=6.3.2
+pkgrel=1
+pkgdesc="SMB2/3 userspace client"
+url="https://github.com/sahlberg/libsmb2"
+arch=('ps4' 'ps5')
+license=('GPL')
+options=(!strip !libtool staticlibs)
+source=("https://github.com/sahlberg/libsmb2/archive/refs/tags/libsmb2-$pkgver.tar.gz")
+sha256sums=('a9e59c2e0bf5fe1232142e2ae3a00697046a0201ce85ae5f80af714cc85dc66a')
+makedepends=("${CARCH}-homebrew-sdk")
+groups=("${CARCH}-homebrew-dev")
+
+prepare() {
+    cd libsmb2-libsmb2-$pkgver
+    sed -i 's|add_definitions(-DPS4_PLATFORM)| |g' CMakeLists.txt
+}
+
+build() {
+    source "${TOOLCHAIN}"
+    cd libsmb2-libsmb2-$pkgver
+
+    ${CMAKE} -DCMAKE_BUILD_TYPE=Release \
+	     -B build \
+             -S .
+    ${MAKE} -C build
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd libsmb2-libsmb2-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} -C build install
+}

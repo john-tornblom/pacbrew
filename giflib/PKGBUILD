@@ -1,0 +1,32 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-giflib
+pkgver=5.2.2
+pkgrel=1
+pkgdesc='Library for reading and writing gif images'
+url='http://giflib.sourceforge.net/'
+arch=('ps4' 'ps5')
+license=('MIT')
+source=("https://downloads.sourceforge.net/project/giflib/giflib-5.x/giflib-${pkgver}.tar.gz")
+sha256sums=('be7ffbd057cadebe2aa144542fd90c6838c6a083b5e8a9048b8ee3b66b29d5fb')
+groups=("${CARCH}-homebrew-dev")
+options=(!strip !libtool staticlibs)
+makedepends=("${CARCH}-homebrew-sdk")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd giflib-${pkgver}
+
+    ${MAKE} libgif.a
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd giflib-${pkgver}
+
+    export DESTDIR="${pkgdir}/${SYSROOT}/${PREFIX}"
+    install -d "${DESTDIR}/lib"
+    install -d "${DESTDIR}/include"
+    install -m 644 libgif.a "${DESTDIR}/lib"
+    install -m 644 gif_lib.h "${DESTDIR}/include"
+}

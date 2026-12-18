@@ -1,0 +1,35 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-fmt
+pkgver=12.2.1
+pkgrel=1
+pkgdesc='Open-source formatting library for C++'
+arch=('ps4' 'ps5')
+url='https://fmt.dev'
+license=('MIT')
+options=(!strip !libtool staticlibs)
+source=("https://github.com/fmtlib/fmt/archive/refs/tags/$pkgver.tar.gz")
+sha256sums=('449374d74f31b67796dece454d59b93e6f1538efcce0e9ac78000c98142c139e')
+groups=("${CARCH}-homebrew-dev")
+makedepends=("${CARCH}-homebrew-sdk")
+depends=("${CARCH}-homebrew-libcxx")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd fmt-$pkgver
+
+    ${CMAKE} -DCMAKE_BUILD_TYPE=Release \
+	     -DFMT_DOC=NO \
+	     -DFMT_TEST=NO \
+	     -B build \
+             -S .
+    ${MAKE} -C build
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd fmt-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} -C build install
+}

@@ -1,0 +1,34 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-libutp
+pkgver=r207.490874c
+_commit=490874c44a2ecf914404b0a20e043c9755fff47b
+pkgrel=1
+pkgdesc='uTorrent Transport Protocol library'
+url='https://github.com/bittorrent/libutp'
+arch=('ps4' 'ps5')
+license=('custom:Public Domain')
+options=(!strip !libtool staticlibs)
+source=("libutp-$_commit.tar.gz::https://github.com/transmission/libutp/archive/$_commit.tar.gz")
+sha256sums=('9137af680cd9cae52444604528c0d3f84c82e79321615f507ef237fe086b5013')
+groups=("${CARCH}-homebrew-dev")
+makedepends=("${CARCH}-homebrew-sdk" "${CARCH}-homebrew-libcxx")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd libutp-$_commit
+
+    ${CMAKE} -DCMAKE_BUILD_TYPE=Release \
+	     -DLIBUTP_BUILD_PROGRAMS=OFF \
+	     -B build \
+             -S .
+    ${MAKE} -C build
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd libutp-$_commit
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} -C build install
+}

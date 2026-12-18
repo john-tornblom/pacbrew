@@ -1,0 +1,654 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?John=20T=C3=B6rnblom?= <john.tornblom@gmail.com>
+Date: Thu, 17 Dec 2026 20:40:12 +0100
+Subject: [PATCH 8/8] egl, glapi: add the videoout platform, and a libGL
+ without GLX
+
+---
+ src/egl/drivers/dri2/egl_dri2.c          |   5 +
+ src/egl/drivers/dri2/egl_dri2.h          |  11 +
+ src/egl/drivers/dri2/platform_videoout.c | 334 +++++++++++++++++++++++
+ src/egl/main/eglapi.c                    |   1 +
+ src/egl/main/egldisplay.c                |   1 +
+ src/egl/main/egldisplay.h                |   2 +
+ src/egl/main/eglsurface.c                |   4 +
+ src/egl/meson.build                      |   5 +-
+ src/mesa/glapi/es2api/meson.build        |   2 +-
+ src/mesa/glapi/glapi/glapi.h             |   3 +-
+ src/mesa/glapi/libgl-egl/gen_symbols.py  |  21 ++
+ src/mesa/glapi/libgl-egl/libgl_egl.c     |  38 +++
+ src/mesa/glapi/libgl-egl/meson.build     |  41 +++
+ src/meson.build                          |   4 +
+ 14 files changed, 469 insertions(+), 3 deletions(-)
+ create mode 100644 src/egl/drivers/dri2/platform_videoout.c
+ create mode 100644 src/mesa/glapi/libgl-egl/gen_symbols.py
+ create mode 100644 src/mesa/glapi/libgl-egl/libgl_egl.c
+ create mode 100644 src/mesa/glapi/libgl-egl/meson.build
+
+diff --git a/src/egl/drivers/dri2/egl_dri2.c b/src/egl/drivers/dri2/egl_dri2.c
+index edee4ff..0e032cf 100644
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -913,6 +913,9 @@ dri2_initialize(_EGLDisplay *disp)
+    case _EGL_PLATFORM_ANDROID:
+       ret = dri2_initialize_android(disp);
+       break;
++   case _EGL_PLATFORM_VIDEOOUT:
++      ret = dri2_initialize_videoout(disp);
++      break;
+    default:
+       UNREACHABLE("Callers ensure we cannot get here.");
+       return EGL_FALSE;
+@@ -1006,6 +1009,8 @@ dri2_display_destroy(_EGLDisplay *disp)
+       break;
+    case _EGL_PLATFORM_DEVICE:
+       break;
++   case _EGL_PLATFORM_VIDEOOUT:
++      break;
+    default:
+       UNREACHABLE("Platform teardown is not properly hooked.");
+       break;
+diff --git a/src/egl/drivers/dri2/egl_dri2.h b/src/egl/drivers/dri2/egl_dri2.h
+index aa5692a..14d3fc9 100644
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -559,6 +559,17 @@ dri2_teardown_wayland(struct dri2_egl_display *dri2_dpy)
+ }
+ #endif
+ 
++#ifdef HAVE_VIDEOOUT_PLATFORM
++EGLBoolean
++dri2_initialize_videoout(_EGLDisplay *disp);
++#else
++static inline EGLBoolean
++dri2_initialize_videoout(_EGLDisplay *disp)
++{
++   return _eglError(EGL_NOT_INITIALIZED, "VideoOut platform not built");
++}
++#endif
++
+ #ifdef HAVE_ANDROID_PLATFORM
+ EGLBoolean
+ dri2_initialize_android(_EGLDisplay *disp);
+diff --git a/src/egl/drivers/dri2/platform_videoout.c b/src/egl/drivers/dri2/platform_videoout.c
+new file mode 100644
+index 0000000..48b81c9
+--- /dev/null
++++ b/src/egl/drivers/dri2/platform_videoout.c
+@@ -0,0 +1,334 @@
++/*
++ * Copyright © 2026 John Törnblom
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++/* EGL on the PS4's and PS5's display: zink on RADV, presenting through kopper to VK_KHR_display. */
++
++#include <assert.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "pipe/p_screen.h"
++#include "util/format/u_formats.h"
++#include "util/u_debug.h"
++
++#include "egl_dri2.h"
++#include "eglglobals.h"
++#include "kopper_interface.h"
++#include "dri_screen.h"
++#include "dri_util.h"
++
++#define VIDEOOUT_DISPLAY_INDEX 0
++
++static_assert(sizeof(struct kopper_display_surface_create_info) <=
++                 sizeof(struct kopper_vk_surface_create_storage),
++              "kopper's storage holds a display surface");
++
++/* The formats VideoOut may scan out. */
++static const enum pipe_format videoout_window_formats[] = {
++   PIPE_FORMAT_BGRA8888_UNORM,
++   PIPE_FORMAT_BGRX8888_UNORM,
++   PIPE_FORMAT_BGRA8888_SRGB,
++   PIPE_FORMAT_BGRX8888_SRGB,
++   PIPE_FORMAT_B10G10R10A2_UNORM,
++   PIPE_FORMAT_B10G10R10X2_UNORM,
++};
++
++static bool
++videoout_is_window_format(struct dri_screen *screen, enum pipe_format format)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(videoout_window_formats); i++) {
++      if (videoout_window_formats[i] == format)
++         return kopperQueryDisplayFormat(screen, VIDEOOUT_DISPLAY_INDEX, format,
++                                         VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
++   }
++   return false;
++}
++
++static void
++videoout_kopper_set_surface_create_info(void *draw, struct kopper_loader_info *out)
++{
++   struct dri2_egl_surface *dri2_surf = draw;
++
++   if (dri2_surf->base.Type != EGL_WINDOW_BIT)
++      return;
++
++   struct kopper_display_surface_create_info *dsci =
++      (struct kopper_display_surface_create_info *)&out->bos;
++   const bool pq = dri2_surf->base.GLColorspace == EGL_GL_COLORSPACE_BT2020_PQ_EXT;
++   memset(&out->bos, 0, sizeof(out->bos));
++   dsci->sType = VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR;
++   dsci->pNext = NULL;
++   /* Surfaces in SDR and in HDR10 don't share a swapchain. */
++   dsci->window = (uintptr_t)dri2_surf->base.NativeSurface * 2 + pq;
++   dsci->display_index = VIDEOOUT_DISPLAY_INDEX;
++   dsci->color_space = pq ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++
++   out->present_opaque = dri2_surf->base.PresentOpaque;
++}
++
++static void
++videoout_kopper_get_drawable_info(struct dri_drawable *draw, int *w, int *h,
++                                  void *loaderPrivate)
++{
++   struct dri2_egl_surface *dri2_surf = loaderPrivate;
++
++   *w = dri2_surf->base.Width;
++   *h = dri2_surf->base.Height;
++}
++
++static const __DRIkopperLoaderExtension videoout_kopper_loader_extension = {
++   .base = {__DRI_KOPPER_LOADER, 1},
++
++   .SetSurfaceCreateInfo = videoout_kopper_set_surface_create_info,
++   .GetDrawableInfo = videoout_kopper_get_drawable_info,
++};
++
++static const __DRIextension *videoout_loader_extensions[] = {
++   &videoout_kopper_loader_extension.base,
++   &image_lookup_extension.base,
++   NULL,
++};
++
++static _EGLSurface *
++videoout_create_surface(_EGLDisplay *disp, EGLint type, _EGLConfig *conf,
++                        void *native_window, const EGLint *attrib_list)
++{
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
++   struct dri2_egl_config *dri2_conf = dri2_egl_config(conf);
++   const char *func = type == EGL_WINDOW_BIT ? "eglCreateWindowSurface"
++                                             : "eglCreatePbufferSurface";
++   struct dri2_egl_surface *dri2_surf;
++   const struct dri_config *config;
++
++   dri2_surf = calloc(1, sizeof *dri2_surf);
++   if (!dri2_surf) {
++      _eglError(EGL_BAD_ALLOC, func);
++      return NULL;
++   }
++
++   if (!dri2_init_surface(&dri2_surf->base, disp, type, conf, attrib_list,
++                          false, native_window))
++      goto cleanup_surface;
++
++   config = dri2_get_dri_config(dri2_conf, type, dri2_surf->base.GLColorspace);
++   if (!config) {
++      _eglError(EGL_BAD_MATCH, "Unsupported surfacetype/colorspace configuration");
++      goto cleanup_surface;
++   }
++
++   /* HDR10 takes 10 bits per component. */
++   if (dri2_surf->base.GLColorspace == EGL_GL_COLORSPACE_BT2020_PQ_EXT &&
++       (type != EGL_WINDOW_BIT || conf->RedSize != 10 || conf->GreenSize != 10 || conf->BlueSize != 10)) {
++      _eglError(EGL_BAD_MATCH, "videoout: HDR10 window surfaces have 10 bits per component");
++      goto cleanup_surface;
++   }
++
++   if (type == EGL_WINDOW_BIT) {
++      int width, height;
++      if (!kopperQueryDisplayExtent(dri2_dpy->dri_screen_render_gpu,
++                                    VIDEOOUT_DISPLAY_INDEX, &width, &height)) {
++         _eglError(EGL_BAD_NATIVE_WINDOW, "videoout: no display to show the window");
++         goto cleanup_surface;
++      }
++      dri2_surf->base.Width = width;
++      dri2_surf->base.Height = height;
++   } else {
++      dri2_surf->visual = dri2_image_format_for_pbuffer_config(dri2_dpy, config);
++      if (dri2_surf->visual == PIPE_FORMAT_NONE)
++         goto cleanup_surface;
++   }
++
++   if (!dri2_create_drawable(dri2_dpy, config, dri2_surf, dri2_surf))
++      goto cleanup_surface;
++
++   if (type == EGL_WINDOW_BIT) {
++      dri2_surf->base.SwapInterval = dri2_dpy->default_swap_interval;
++      kopperSetSwapInterval(dri2_surf->dri_drawable, dri2_dpy->default_swap_interval);
++   }
++
++   return &dri2_surf->base;
++
++cleanup_surface:
++   free(dri2_surf);
++   return NULL;
++}
++
++static _EGLSurface *
++videoout_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
++                               void *native_window, const EGLint *attrib_list)
++{
++   return videoout_create_surface(disp, EGL_WINDOW_BIT, conf, native_window,
++                                  attrib_list);
++}
++
++static _EGLSurface *
++videoout_create_pbuffer_surface(_EGLDisplay *disp, _EGLConfig *conf,
++                                const EGLint *attrib_list)
++{
++   return videoout_create_surface(disp, EGL_PBUFFER_BIT, conf, NULL,
++                                  attrib_list);
++}
++
++static EGLBoolean
++videoout_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
++{
++   struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
++
++   driDestroyDrawable(dri2_surf->dri_drawable);
++
++   dri2_fini_surface(surf);
++   free(dri2_surf);
++   return EGL_TRUE;
++}
++
++static EGLBoolean
++videoout_swap_interval(_EGLDisplay *disp, _EGLSurface *surf, EGLint interval)
++{
++   struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
++
++   kopperSetSwapInterval(dri2_surf->dri_drawable, interval);
++   return EGL_TRUE;
++}
++
++static EGLBoolean
++videoout_swap_buffers_with_damage(_EGLDisplay *disp, _EGLSurface *draw,
++                                  const EGLint *rects, EGLint n_rects)
++{
++   struct dri2_egl_surface *dri2_surf = dri2_egl_surface(draw);
++
++   if (draw->Type != EGL_WINDOW_BIT)
++      return EGL_TRUE;
++
++   if (n_rects)
++      kopperSwapBuffersWithDamage(dri2_surf->dri_drawable,
++                                  __DRI2_FLUSH_CONTEXT | __DRI2_FLUSH_INVALIDATE_ANCILLARY,
++                                  n_rects, rects);
++   else
++      kopperSwapBuffers(dri2_surf->dri_drawable,
++                        __DRI2_FLUSH_CONTEXT | __DRI2_FLUSH_INVALIDATE_ANCILLARY);
++
++   kopperQuerySurfaceSize(dri2_surf->dri_drawable, &dri2_surf->base.Width,
++                          &dri2_surf->base.Height);
++   return EGL_TRUE;
++}
++
++static EGLBoolean
++videoout_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw)
++{
++   return videoout_swap_buffers_with_damage(disp, draw, NULL, 0);
++}
++
++static EGLint
++videoout_query_buffer_age(_EGLDisplay *disp, _EGLSurface *surf)
++{
++   struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
++
++   return kopperQueryBufferAge(dri2_surf->dri_drawable);
++}
++
++static const struct dri2_egl_display_vtbl dri2_videoout_display_vtbl = {
++   .create_window_surface = videoout_create_window_surface,
++   .create_pbuffer_surface = videoout_create_pbuffer_surface,
++   .destroy_surface = videoout_destroy_surface,
++   .create_image = dri2_create_image_khr,
++   .swap_interval = videoout_swap_interval,
++   .swap_buffers = videoout_swap_buffers,
++   .swap_buffers_with_damage = videoout_swap_buffers_with_damage,
++   .query_buffer_age = videoout_query_buffer_age,
++   .get_dri_drawable = dri2_surface_get_dri_drawable,
++};
++
++static void
++videoout_add_configs(_EGLDisplay *disp)
++{
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
++   unsigned window_configs = 0;
++
++   /* Window configs first, so that matching pbuffer configs are merged into them. */
++   for (unsigned pass = 0; pass < 2; pass++) {
++      for (unsigned i = 0; dri2_dpy->driver_configs[i] != NULL; i++) {
++         const struct gl_config *gl_config =
++            (const struct gl_config *)dri2_dpy->driver_configs[i];
++         const bool window = videoout_is_window_format(dri2_dpy->dri_screen_render_gpu, gl_config->color_format);
++
++         if (window != (pass == 0))
++            continue;
++
++         struct dri2_egl_config *dri2_conf =
++            dri2_add_config(disp, dri2_dpy->driver_configs[i],
++                            window ? EGL_WINDOW_BIT | EGL_PBUFFER_BIT : EGL_PBUFFER_BIT,
++                            NULL);
++         if (dri2_conf && window)
++            window_configs++;
++      }
++   }
++
++   if (!window_configs)
++      _eglLog(_EGL_WARNING, "videoout: no config the display can show");
++}
++
++EGLBoolean
++dri2_initialize_videoout(_EGLDisplay *disp)
++{
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
++   const char *err;
++
++   dri2_dpy->fd_render_gpu = -1;
++   dri2_dpy->fd_display_gpu = -1;
++
++   disp->Device = _eglFindDevice(-1, true);
++   if (!disp->Device) {
++      err = "videoout: no EGL device";
++      goto cleanup;
++   }
++
++   dri2_dpy->driver_name = strdup("zink");
++   if (!dri2_dpy->driver_name) {
++      err = "videoout: out of memory";
++      goto cleanup;
++   }
++
++   dri2_detect_swrast_kopper(disp);
++   if (!dri2_dpy->kopper) {
++      err = "videoout: the display is drawn to by zink through kopper";
++      goto cleanup;
++   }
++   dri2_dpy->loader_extensions = videoout_loader_extensions;
++
++   if (!dri2_create_screen(disp)) {
++      err = "videoout: failed to create the zink screen";
++      goto cleanup;
++   }
++
++   if (!dri2_dpy->dri_screen_render_gpu->base.screen->caps.graphics) {
++      err = "videoout: zink found no Vulkan device that draws";
++      goto cleanup;
++   }
++
++   dri2_setup_screen(disp);
++   /* FIFO only. */
++   dri2_setup_swap_interval(disp, 1);
++
++   disp->Extensions.EXT_buffer_age = EGL_TRUE;
++   disp->Extensions.EXT_swap_buffers_with_damage = EGL_TRUE;
++
++   /* HDR10, where the screen takes it now. */
++   if (disp->Extensions.KHR_gl_colorspace &&
++       kopperQueryDisplayFormat(dri2_dpy->dri_screen_render_gpu, VIDEOOUT_DISPLAY_INDEX,
++                                PIPE_FORMAT_B10G10R10A2_UNORM, VK_COLOR_SPACE_HDR10_ST2084_EXT))
++      disp->Extensions.EXT_gl_colorspace_bt2020_pq = EGL_TRUE;
++
++   videoout_add_configs(disp);
++
++   /* Last, so that nothing calls through it during the initialization. */
++   dri2_dpy->vtbl = &dri2_videoout_display_vtbl;
++
++   return EGL_TRUE;
++
++cleanup:
++   return _eglError(EGL_NOT_INITIALIZED, err);
++}
+diff --git a/src/egl/main/eglapi.c b/src/egl/main/eglapi.c
+index fb5a8b6..8577bd2 100644
+--- a/src/egl/main/eglapi.c
++++ b/src/egl/main/eglapi.c
+@@ -549,6 +549,7 @@ _eglCreateExtensionsString(_EGLDisplay *disp)
+    _EGL_CHECK_EXTENSION(EXT_buffer_age);
+    _EGL_CHECK_EXTENSION(EXT_config_select_group);
+    _EGL_CHECK_EXTENSION(EXT_create_context_robustness);
++   _EGL_CHECK_EXTENSION(EXT_gl_colorspace_bt2020_pq);
+    _EGL_CHECK_EXTENSION(EXT_image_dma_buf_import);
+    _EGL_CHECK_EXTENSION(EXT_image_dma_buf_import_modifiers);
+    _EGL_CHECK_EXTENSION(EXT_present_opaque);
+diff --git a/src/egl/main/egldisplay.c b/src/egl/main/egldisplay.c
+index 03fe8de..4aceef9 100644
+--- a/src/egl/main/egldisplay.c
++++ b/src/egl/main/egldisplay.c
+@@ -84,6 +84,7 @@ static const struct {
+    {_EGL_PLATFORM_SURFACELESS, "surfaceless"},
+    {_EGL_PLATFORM_DEVICE, "device"},
+    {_EGL_PLATFORM_WINDOWS, "windows"},
++   {_EGL_PLATFORM_VIDEOOUT, "videoout"},
+ };
+ 
+ /**
+diff --git a/src/egl/main/egldisplay.h b/src/egl/main/egldisplay.h
+index 6178140..2817ef4 100644
+--- a/src/egl/main/egldisplay.h
++++ b/src/egl/main/egldisplay.h
+@@ -55,6 +55,7 @@ enum _egl_platform_type {
+    _EGL_PLATFORM_SURFACELESS,
+    _EGL_PLATFORM_DEVICE,
+    _EGL_PLATFORM_WINDOWS,
++   _EGL_PLATFORM_VIDEOOUT,
+ 
+    _EGL_NUM_PLATFORMS,
+    _EGL_INVALID_PLATFORM = -1
+@@ -104,6 +105,7 @@ struct _egl_extensions {
+    EGLBoolean EXT_buffer_age;
+    EGLBoolean EXT_config_select_group;
+    EGLBoolean EXT_create_context_robustness;
++   EGLBoolean EXT_gl_colorspace_bt2020_pq;
+    EGLBoolean EXT_image_dma_buf_import;
+    EGLBoolean EXT_image_dma_buf_import_modifiers;
+    EGLBoolean EXT_pixel_format_float;
+diff --git a/src/egl/main/eglsurface.c b/src/egl/main/eglsurface.c
+index 14dc686..4c03f05 100644
+--- a/src/egl/main/eglsurface.c
++++ b/src/egl/main/eglsurface.c
+@@ -79,6 +79,10 @@ _eglParseSurfaceAttribList(_EGLSurface *surf, const EGLint *attrib_list)
+          case EGL_GL_COLORSPACE_SRGB_KHR:
+          case EGL_GL_COLORSPACE_LINEAR_KHR:
+             break;
++         case EGL_GL_COLORSPACE_BT2020_PQ_EXT:
++            if (!disp->Extensions.EXT_gl_colorspace_bt2020_pq)
++               err = EGL_BAD_ATTRIBUTE;
++            break;
+          default:
+             err = EGL_BAD_ATTRIBUTE;
+          }
+diff --git a/src/egl/meson.build b/src/egl/meson.build
+index 4e62ee4..e22e207 100644
+--- a/src/egl/meson.build
++++ b/src/egl/meson.build
+@@ -133,6 +133,9 @@ if with_dri
+       ]
+     endif
+   endif
++  if with_platform_videoout
++    files_egl += files('drivers/dri2/platform_videoout.c')
++  endif
+   if with_platform_android
+     deps_for_egl += [dep_android, idep_u_gralloc]
+     files_egl += files('drivers/dri2/platform_android.c')
+@@ -245,7 +248,7 @@ else
+     name : 'egl',
+     description : 'Mesa EGL Library',
+     version : meson.project_version(),
+-    libraries : libegl,
++    libraries : [libegl, sce_sysmodule_libs],
+     libraries_private: gl_priv_libs,
+     requires_private : gl_priv_reqs,
+     extra_cflags : gl_pkgconfig_c_flags,
+diff --git a/src/mesa/glapi/es2api/meson.build b/src/mesa/glapi/es2api/meson.build
+index be999c1..c2acea6 100644
+--- a/src/mesa/glapi/es2api/meson.build
++++ b/src/mesa/glapi/es2api/meson.build
+@@ -48,7 +48,7 @@ pkg.generate(
+   filebase : 'glesv2',
+   description : 'Mesa OpenGL ES 2.0 library',
+   version : meson.project_version(),
+-  libraries : libgles2,
++  libraries : [libgles2, sce_sysmodule_libs],
+   libraries_private : gl_priv_libs,
+ )
+ 
+diff --git a/src/mesa/glapi/glapi/glapi.h b/src/mesa/glapi/glapi/glapi.h
+index 14575cc..13e1665 100644
+--- a/src/mesa/glapi/glapi/glapi.h
++++ b/src/mesa/glapi/glapi/glapi.h
+@@ -72,7 +72,8 @@ struct _glapi_table;
+ _GLAPI_EXPORT extern __THREAD_INITIAL_EXEC struct _glapi_table * _mesa_glapi_tls_Dispatch;
+ _GLAPI_EXPORT extern __THREAD_INITIAL_EXEC void * _mesa_glapi_tls_Context;
+ 
+-#if DETECT_OS_WINDOWS && !defined(MAPI_MODE_SHARED_GLAPI)
++/* Like Windows DLLs, PS4 and PS5 modules can't use each other's TLS variables. */
++#if (DETECT_OS_WINDOWS && !defined(MAPI_MODE_SHARED_GLAPI)) || defined(__SCE__)
+ # define GET_DISPATCH() _mesa_glapi_get_dispatch()
+ # define GET_CURRENT_CONTEXT(C)  struct gl_context *C = (struct gl_context *) _mesa_glapi_get_context()
+ #else
+diff --git a/src/mesa/glapi/libgl-egl/gen_symbols.py b/src/mesa/glapi/libgl-egl/gen_symbols.py
+new file mode 100644
+index 0000000..2c25b09
+--- /dev/null
++++ b/src/mesa/glapi/libgl-egl/gen_symbols.py
+@@ -0,0 +1,21 @@
++# Copyright © 2026
++# SPDX-License-Identifier: MIT
++"""Prints the OpenGL functions libGL without GLX exports, for mapi_abi.py --gl_symbols."""
++
++import os
++import sys
++
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'glapi', 'gen'))
++import gl_XML  # noqa: E402
++import glX_XML  # noqa: E402
++
++# Mesa's XML declares these differently from <GL/glext.h>; GLX's libGL doesn't export them either.
++DIFFERENT_PROTOTYPE = {
++    'glMultiDrawArraysIndirectCount', 'glMultiDrawArraysIndirectCountARB',
++    'glMultiDrawElementsIndirectCount', 'glMultiDrawElementsIndirectCountARB',
++}
++
++api = gl_XML.parse_GL_API(sys.argv[1], glX_XML.glx_item_factory())
++names = {'gl' + name for func in api.functionIterateByOffset() for name in func.entry_points
++         if not func.has_different_protocol(name)}
++print('\n'.join(sorted(names - DIFFERENT_PROTOTYPE)))
+diff --git a/src/mesa/glapi/libgl-egl/libgl_egl.c b/src/mesa/glapi/libgl-egl/libgl_egl.c
+new file mode 100644
+index 0000000..99d18fd
+--- /dev/null
++++ b/src/mesa/glapi/libgl-egl/libgl_egl.c
+@@ -0,0 +1,38 @@
++/* Copyright (C) 2010 LunarG Inc.
++ * Copyright © 2026 John Törnblom
++ * SPDX-License-Identifier: MIT
++ */
++
++/* libGL.so.1 without GLX: OpenGL's entry points, dispatched as libGLESv2's are (libgles2_public.c). */
++
++#include "glapi/glapi_priv.h"
++
++#if defined(_GLAPI_ENTRY_ARCH_TLS_H)
++#include _GLAPI_ENTRY_ARCH_TLS_H
++#define MAPI_TMP_STUB_ASM_GCC_NO_HIDDEN
++#else
++/* C version of the public entries */
++#define MAPI_TMP_DEFINES
++#define MAPI_TMP_PUBLIC_ENTRIES_NO_HIDDEN
++#endif /* defined(_GLAPI_ENTRY_ARCH_TLS_H) */
++
++#include "gl_glapi_mapi_tmp.h"
++
++/* For programs that look up functions as with GLX. */
++typedef void (*libgl_proc)(void);
++
++libgl_proc eglGetProcAddress(const char *procname);
++PUBLIC libgl_proc glXGetProcAddressARB(const unsigned char *name);
++PUBLIC libgl_proc glXGetProcAddress(const unsigned char *name);
++
++PUBLIC libgl_proc
++glXGetProcAddressARB(const unsigned char *name)
++{
++   return eglGetProcAddress((const char *)name);
++}
++
++PUBLIC libgl_proc
++glXGetProcAddress(const unsigned char *name)
++{
++   return eglGetProcAddress((const char *)name);
++}
+diff --git a/src/mesa/glapi/libgl-egl/meson.build b/src/mesa/glapi/libgl-egl/meson.build
+new file mode 100644
+index 0000000..c5aeae9
+--- /dev/null
++++ b/src/mesa/glapi/libgl-egl/meson.build
+@@ -0,0 +1,41 @@
++# Copyright © 2026 John Törnblom
++# SPDX-License-Identifier: MIT
++
++libgl_egl_symbols = custom_target(
++  'libgl-egl-symbols.txt',
++  input : ['gen_symbols.py', '../glapi/gen/gl_and_es_API.xml'],
++  output : 'libgl-egl-symbols.txt',
++  command : [prog_python, '@INPUT0@', '@INPUT1@'],
++  depend_files : glapi_xml_py_deps,
++  capture : true,
++)
++
++gl_glapi_mapi_tmp_h = custom_target(
++  'gl_glapi_mapi_tmp.h',
++  input : ['../mapi_abi.py', '../glapi/gen/gl_and_es_API.xml', libgl_egl_symbols],
++  output : 'gl_glapi_mapi_tmp.h',
++  command : [prog_python, '@INPUT0@', '--printer', 'glapi', '--gl_symbols', '@INPUT2@', '@INPUT1@'],
++  depend_files : glapi_xml_py_deps,
++  capture : true,
++)
++
++libgl = shared_library(
++  'GL',
++  ['libgl_egl.c', gl_glapi_mapi_tmp_h],
++  c_args : [c_msvc_compat_args, gcc_lto_quirk],
++  gnu_symbol_visibility : 'hidden',
++  link_args : [ld_args_gc_sections],
++  include_directories : [inc_mesa, inc_src, inc_include],
++  link_with : [shared_glapi_lib, libegl],
++  dependencies : [dep_thread, dep_m, dep_dl, idep_mesautilc11],
++  version : '1.2.0',
++  install : true,
++)
++
++pkg.generate(
++  name : 'gl',
++  description : 'Mesa OpenGL Library (GL entry points over EGL, without GLX)',
++  version : meson.project_version(),
++  libraries : [libgl, sce_sysmodule_libs],
++  libraries_private : gl_priv_libs,
++)
+diff --git a/src/meson.build b/src/meson.build
+index c36f44b..63cb81c 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -160,6 +160,10 @@ endif
+ if with_egl
+   subdir('egl')
+ endif
++# A libGL without GLX for desktop GL software.
++if with_platform_videoout and with_opengl and with_egl and with_glx == 'disabled' and not with_glvnd
++  subdir('mesa/glapi/libgl-egl')
++endif
+ if with_gallium
+   if with_glx == 'dri' or with_platform_x11
+     subdir('gallium/targets/dril')

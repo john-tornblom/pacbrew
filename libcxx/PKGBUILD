@@ -1,0 +1,88 @@
+source ../platform.sh
+
+pkgname=${PLATFORM}-libcxx
+pkgver=20.1.8
+pkgrel=3
+pkgdesc='LLVM C++ Standard Library'
+arch=('ps4' 'ps5')
+url='https://libcxx.llvm.org'
+license=('Apache2')
+options=(!strip staticlibs)
+source=("https://github.com/llvm/llvm-project/releases/download/llvmorg-${pkgver}/llvm-project-${pkgver}.src.tar.xz"
+	'0001-filesystem-no-copy_file_range-before-FreeBSD-13.patch'
+	'0002-atomic-extern-C-around-sys-umtx.h.patch')
+sha256sums=('6898f963c8e938981e6c4a302e83ec5beb4630147c7311183cf61069af16333d'
+	    '47f63ebff808f290191a98ad527124861982889c2525ede270400e64f4ee96d8'
+	    'cb590d15f56c4fd9b992c053456c9fc2636fc5bdf59e06df10809f5d24cf6c9d')
+groups=("${PLATFORM}-dev")
+makedepends=("${PLATFORM}-sdk")
+
+prepare() {
+    cd llvm-project-$pkgver.src
+
+    for p in "${srcdir}"/[0-9][0-9][0-9][0-9]-*.patch; do
+	patch -Np1 -i "$p"
+    done
+}
+
+build() {
+    source "${TOOLCHAIN}"
+    cd llvm-project-$pkgver.src
+
+    local target=$(${CC} -dumpmachine)
+    local opts=()
+    if [[ "${PLATFORM}" = *-payload ]]; then # the kernel does not know where payloads are
+	opts+=(-DLIBUNWIND_IS_BAREMETAL=YES)
+    fi
+
+    ${CMAKE} -S runtimes -B build \
+	     -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+	     -DCMAKE_BUILD_TYPE=Release \
+	     -DCMAKE_CXX_FLAGS="-nostdlib++" \
+	     -DLLVM_ENABLE_RUNTIMES="compiler-rt;libunwind;libcxxabi;libcxx" \
+	     -DLIBCXX_ENABLE_STATIC=YES \
+	     -DLIBCXX_ENABLE_RTTI=YES \
+	     -DLIBCXX_ENABLE_EXCEPTIONS=YES \
+	     -DLIBCXX_ENABLE_THREADS=YES \
+	     -DLIBCXX_ENABLE_SHARED=NO \
+	     -DLIBCXX_ENABLE_ABI_LINKER_SCRIPT=NO \
+	     -DLIBCXX_CXX_ABI=libcxxabi \
+	     -DLIBCXXABI_ENABLE_STATIC=YES \
+	     -DLIBCXXABI_ENABLE_EXCEPTIONS=YES \
+	     -DLIBCXXABI_ENABLE_THREADS=YES \
+	     -DLIBCXXABI_USE_LLVM_UNWINDER=YES \
+	     -DLIBCXXABI_ENABLE_SHARED=NO \
+	     -DLIBCXXABI_USE_COMPILER_RT=YES \
+	     -DLIBCXXABI_HAS_CXA_THREAD_ATEXIT_IMPL=NO \
+	     -DLIBUNWIND_ENABLE_STATIC=YES \
+	     -DLIBUNWIND_ENABLE_THREADS=YES \
+	     -DLIBUNWIND_ENABLE_SHARED=NO \
+	     -DLIBUNWIND_USE_COMPILER_RT=YES \
+	     -DCMAKE_ASM_COMPILER_TARGET=${target} \
+	     -DCMAKE_C_COMPILER_TARGET=${target} \
+	     -DCMAKE_CXX_COMPILER_TARGET=${target} \
+	     -DCOMPILER_RT_BAREMETAL_BUILD=ON \
+	     -DCOMPILER_RT_HAS_STD_C11_FLAG=ON \
+	     -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON \
+	     -DCOMPILER_RT_EXCLUDE_ATOMIC_BUILTIN=ON \
+	     -DCOMPILER_RT_BUILD_SANITIZERS=OFF \
+	     -DCOMPILER_RT_BUILD_XRAY=OFF \
+	     -DCOMPILER_RT_BUILD_MEMPROF=OFF \
+	     -DCOMPILER_RT_BUILD_PROFILE=OFF \
+	     -DCOMPILER_RT_BUILD_CTX_PROFILE=OFF \
+	     -DCOMPILER_RT_BUILD_ORC=OFF \
+	     -DCOMPILER_RT_BUILD_LIBFUZZER=OFF \
+	     -DCOMPILER_RT_BUILD_GWP_ASAN=OFF \
+	     "${opts[@]}"
+    ${MAKE} -C build
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd llvm-project-$pkgver.src
+
+    ${MAKE} -C build install DESTDIR="${pkgdir}/${SYSROOT}"
+
+    ln -s "freebsd/libclang_rt.builtins-x86_64.a" \
+       "${pkgdir}/${SYSROOT}/${PREFIX}/lib/libclang_rt.builtins.a"
+}

@@ -1,0 +1,40 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-libnfs
+pkgver=8.1.0
+pkgrel=1
+pkgdesc="client library for accessing NFS shares"
+url="https://github.com/sahlberg/libnfs"
+arch=('ps4' 'ps5')
+license=('GPL')
+options=(!strip !libtool staticlibs)
+source=("https://github.com/sahlberg/libnfs/archive/libnfs-$pkgver.tar.gz")
+sha256sums=('7a8c39bed7678b84ac0ab4607b64b5ce44e14c1bbe463cc072314ff4e75754ae')
+makedepends=("${CARCH}-homebrew-sdk")
+groups=("${CARCH}-homebrew-dev")
+
+prepare() {
+    source "${TOOLCHAIN}"
+    cd libnfs-libnfs-$pkgver
+
+    autoreconf -vif
+}
+
+build() {
+    source "${TOOLCHAIN}"
+    cd libnfs-libnfs-$pkgver
+
+    export CFLAGS="-Wno-cast-align"
+    ./configure --prefix="${PREFIX}" --host=x86_64-pc-freebsd \
+		--enable-static --disable-shared \
+		--without-libkrb5 --disable-utils
+    ${MAKE}
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd libnfs-libnfs-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install
+}

@@ -1,0 +1,40 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-file
+pkgver=5.48
+pkgrel=2
+pkgdesc='File type identification utility'
+arch=('ps4' 'ps5')
+license=('custom')
+url='https://www.darwinsys.com/file/'
+options=(!strip !libtool staticlibs)
+source=("https://astron.com/pub/file/file-$pkgver.tar.gz")
+sha256sums=('ed14656883b23a364b4057c05595d93252da9bc473d30106519519d0da141283')
+makedepends=("${CARCH}-homebrew-sdk" "${CARCH}-homebrew-openlibm")
+depends=("${CARCH}-homebrew-zlib" "${CARCH}-homebrew-xz" "${CARCH}-homebrew-bzip2"
+	 "${CARCH}-homebrew-zstd")
+groups=("${CARCH}-homebrew-dev")
+
+build() {
+    cd file-$pkgver
+
+    # When cross-compiling, build system needs the same version of file as the target
+    ./configure --prefix="$PWD/host"
+    make install V=1
+    export FILE_COMPILE=$PWD/host/bin/file
+    make distclean
+
+    source "${TOOLCHAIN}"
+    ./configure --prefix="${PREFIX}" --host=x86_64-pc-freebsd \
+		--enable-static --disable-shared
+    # Passed to make, since magic/Makefile overrides it from the environment
+    ${MAKE} V=1 FILE_COMPILE="${FILE_COMPILE}" bin_PROGRAMS=
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd file-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install bin_PROGRAMS=
+}

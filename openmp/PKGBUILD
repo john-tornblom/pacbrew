@@ -1,0 +1,36 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-openmp
+pkgver=20.1.8
+pkgrel=1
+pkgdesc="LLVM OpenMP Runtime Library"
+arch=('ps4' 'ps5')
+url="https://openmp.llvm.org/"
+license=('Apache2')
+options=(!strip staticlibs)
+source=("https://github.com/llvm/llvm-project/releases/download/llvmorg-${pkgver}/llvm-project-${pkgver}.src.tar.xz")
+sha256sums=('6898f963c8e938981e6c4a302e83ec5beb4630147c7311183cf61069af16333d')
+groups=("${CARCH}-homebrew-dev")
+makedepends=("${CARCH}-homebrew-sdk" "${CARCH}-homebrew-libcxx")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd llvm-project-$pkgver.src
+
+    ${CMAKE} -S runtimes -B build \
+	     -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+	     -DCMAKE_BUILD_TYPE=Release \
+	     -DLLVM_ENABLE_RUNTIMES="openmp" \
+	     -DLIBOMP_ENABLE_SHARED=NO \
+	     -DOPENMP_STANDALONE_BUILD=YES \
+	     -DOPENMP_ENABLE_LIBOMPTARGET=NO \
+	     -DOPENMP_ENABLE_OMPT_TOOLS=NO
+    ${MAKE} -C build
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd llvm-project-$pkgver.src
+
+    ${MAKE} -C build install DESTDIR="${pkgdir}/${SYSROOT}"
+}

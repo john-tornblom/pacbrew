@@ -1,0 +1,40 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-xz
+pkgver=5.8.5
+pkgrel=1
+pkgdesc='Library and command line tools for XZ and LZMA compressed files'
+arch=('ps4' 'ps5')
+url='https://github.com/tukaani-project/xz'
+license=('GPL' 'LGPL' 'custom')
+options=(!strip !libtool staticlibs)
+source=("https://github.com/tukaani-project/xz/releases/download/v${pkgver}/xz-${pkgver}.tar.xz")
+sha256sums=('753b33d20371fc0765e202763ef7771000b255fcb0b73951cf8c2baa86be47d2')
+groups=("${CARCH}-homebrew-dev")
+makedepends=("${CARCH}-homebrew-sdk")
+
+prepare() {
+    cd xz-$pkgver
+    ./autogen.sh
+}
+
+build() {
+    source "${TOOLCHAIN}"
+    cd xz-$pkgver
+
+    ./configure --prefix="${PREFIX}" --host=x86_64-pc-freebsd \
+		--enable-static --disable-shared \
+		--disable-nls --disable-rpath \
+		--disable-scripts --disable-xz \
+		--disable-xzdec --disable-lzmadec --disable-lzmainfo \
+		--disable-doc
+    ${MAKE}
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd xz-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install
+}

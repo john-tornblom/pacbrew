@@ -1,0 +1,40 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-luajit
+pkgver=2.1.1795877850
+pkgrel=1
+pkgdesc='Just-in-time compiler and drop-in replacement for Lua 5.1'
+arch=('ps4' 'ps5')
+url='https://luajit.org/'
+license=('MIT')
+options=(!strip !libtool staticlibs)
+source=("git+https://github.com/LuaJIT/LuaJIT.git#commit=b82d612fe6d4d9901e63cb9fb9d7ddd201b03180")
+sha256sums=('SKIP')
+groups=("${CARCH}-homebrew-dev")
+makedepends=("${CARCH}-homebrew-sdk" "${CARCH}-homebrew-openlibm" "${CARCH}-homebrew-libcxx")
+
+prepare() {
+    cd LuaJIT
+    # LuaJIT disables ffi and the JIT compiler on the consoles: build it as for FreeBSD
+    sed -i 's/__ORBIS__\|__PROSPERO__/__JUNK__/g' src/lj_arch.h
+
+    # add missing transitive dependency to libunwind to luajit.pc
+    sed -i 's|-ldl|-ldl -lunwind|g' etc/luajit.pc
+}
+
+build() {
+    source "${TOOLCHAIN}"
+    cd LuaJIT
+
+    ${MAKE} amalg BUILDMODE=static \
+	    CROSS="${CROSS_PREFIX}" \
+	    DEFAULT_CC="clang" TARGET_LIBS="-lunwind" Q=
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd LuaJIT
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install PREFIX="${PREFIX}"
+}

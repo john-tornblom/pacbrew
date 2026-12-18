@@ -1,0 +1,37 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-glew
+pkgver=2.3.1
+pkgrel=2
+pkgdesc="The OpenGL Extension Wrangler Library"
+arch=('ps4' 'ps5')
+url="https://github.com/nigels-com/glew"
+license=('custom')
+options=(!strip !libtool staticlibs)
+source=("https://github.com/nigels-com/glew/releases/download/glew-${pkgver}/glew-${pkgver}.tgz")
+sha256sums=('b64790f94b926acd7e8f84c5d6000a86cb43967bd1e688b03089079799c9e889')
+groups=("${CARCH}-homebrew-dev")
+depends=("${CARCH}-homebrew-glu") # for glew.h
+makedepends=("${CARCH}-homebrew-sdk" "${CARCH}-homebrew-mesa")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd glew-${pkgver}
+
+    # GLEW_EGL: look up functions with eglGetProcAddress, as there is no GLX
+    ${CMAKE} -S build/cmake -B builddir \
+	     -DCMAKE_BUILD_TYPE=Release \
+	     -DBUILD_SHARED_LIBS=OFF \
+	     -DGLEW_EGL=YES \
+	     -DGLEW_X11=NO \
+	     -DBUILD_UTILS=NO
+    ${CMAKE} --build builddir --target glew_s
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd glew-${pkgver}
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${CMAKE} --install builddir
+}

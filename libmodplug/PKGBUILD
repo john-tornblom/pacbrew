@@ -1,0 +1,40 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-libmodplug
+pkgver=0.8.9.0
+pkgrel=1
+pkgdesc='A MOD playing library'
+arch=('ps4' 'ps5')
+url='http://modplug-xmms.sourceforge.net'
+license=('LicenseRef-PublicDomain')
+source=("https://downloads.sourceforge.net/modplug-xmms/libmodplug-${pkgver}.tar.gz")
+sha256sums=('457ca5a6c179656d66c01505c0d95fafaead4329b9dbaa0f997d00a3508ad9de')
+options=(!strip !libtool staticlibs)
+groups=("${CARCH}-homebrew-dev")
+depends=("${CARCH}-homebrew-openlibm")
+makedepends=("${CARCH}-homebrew-sdk" "${CARCH}-homebrew-libcxx")
+
+prepare() {
+    cd libmodplug-$pkgver
+    sed -i 's|-ffast-math||g' configure.ac
+    sed -i 's|-lstdc++|-lc++|g' libmodplug.pc.in
+    autoreconf -vfi
+}
+
+build() {
+    source "${TOOLCHAIN}"
+    cd libmodplug-$pkgver
+
+    ./configure --prefix="${PREFIX}" --host=x86_64-pc-freebsd \
+		--enable-static --disable-shared \
+		CXXFLAGS=-std=c++11
+    ${MAKE}
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd libmodplug-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install
+}

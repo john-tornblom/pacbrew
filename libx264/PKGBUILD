@@ -1,0 +1,38 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-libx264
+pkgver=0.165.r3222.b35605a
+pkgrel=2
+pkgdesc='Open Source H264/AVC video encoder'
+arch=('ps4' 'ps5')
+url='https://www.videolan.org/developers/x264.html'
+license=('GPL-2.0-only')
+source=("git+https://code.videolan.org/videolan/x264.git#branch=stable")
+sha256sums=('SKIP')
+options=(!strip !libtool staticlibs)
+groups=("${CARCH}-homebrew-dev")
+depends=("${CARCH}-homebrew-openlibm")
+makedepends=("${CARCH}-homebrew-sdk")
+
+pkgver() {
+    cd x264
+    ./version.sh | grep X264_POINTVER | sed -r 's/^#define X264_POINTVER "([0-9]+\.[0-9]+)\.([0-9]+) (.*)"$/\1.r\2.\3/'
+}
+
+build() {
+    source "${TOOLCHAIN}"
+    cd x264
+    export AS=nasm
+    ./configure --prefix="${PREFIX}" --host=x86_64-pc-freebsd \
+		--enable-static \
+		--disable-avs
+    ${MAKE}
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd x264
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install
+}

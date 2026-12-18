@@ -1,0 +1,44 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-dav1d
+pkgver=1.5.5
+pkgrel=1
+pkgdesc='AV1 cross-platform decoder focused on speed and correctness'
+url='https://code.videolan.org/videolan/dav1d'
+arch=('ps4' 'ps5')
+license=('BSD-2-Clause')
+options=(!strip !libtool staticlibs)
+source=("https://code.videolan.org/videolan/dav1d/-/archive/${pkgver}/dav1d-${pkgver}.tar.gz"
+	'0001-thread.h-let-pthread_np.h-include-sys-param.h-on-FreeBSD.patch')
+sha256sums=('76ad07ab121d68407b64a6f50f540c90ca0b066d178bdc9adbea14acf4ce25a9'
+	    '455e1576ecccf5aff3e7bcc0ae27219437d7d118afaf4e294b19dea121155268')
+groups=("${CARCH}-homebrew-dev")
+makedepends=("${CARCH}-homebrew-sdk")
+
+prepare() {
+    cd dav1d-${pkgver}
+    local p
+    for p in "${srcdir}"/[0-9][0-9][0-9][0-9]-*.patch; do
+	patch -Np1 -i "$p"
+    done
+}
+
+build() {
+    source "${TOOLCHAIN}"
+    cd dav1d-${pkgver}
+
+    # The x86 assembly (SSSE3/AVX) is what makes software AV1 fast; it needs nasm on the build host.
+    ${MESON} setup builddir \
+	     -Denable_asm=true \
+	     -Denable_tools=false \
+	     -Denable_tests=false \
+	     -Denable_examples=false
+    ${MESON} compile -C builddir
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd dav1d-${pkgver}
+
+    ${MESON} install -C builddir --destdir "${pkgdir}/${SYSROOT}"
+}

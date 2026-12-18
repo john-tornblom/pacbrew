@@ -1,0 +1,42 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-sdl2_image
+pkgver=2.8.12
+pkgrel=2
+pkgdesc='SDL2 image loading library.'
+arch=('ps4' 'ps5')
+url='https://libsdl.org/projects/SDL_image'
+license=('zlib')
+options=(!strip !libtool staticlibs)
+source=("https://github.com/libsdl-org/SDL_image/releases/download/release-${pkgver}/SDL2_image-${pkgver}.tar.gz"
+	"0001-cmake-without-the-shared-library-SDL2_image-SDL2_image-is-the-static-one.patch")
+sha256sums=('393f5efb50536ec13ca4f4affb69cc9966d3c3f969e6c5e701faddf9f9785381'
+	    '7500009f7eb5ea51b9882bbf77856ce09f3a1739f8a443d554c4cba824b06389')
+groups=("${CARCH}-homebrew-dev")
+makedepends=("${CARCH}-homebrew-sdk" "${CARCH}-homebrew-openlibm")
+depends=("${CARCH}-homebrew-sdl2"
+	 "${CARCH}-homebrew-libpng"
+	 "${CARCH}-homebrew-libjpeg-turbo"
+	 "${CARCH}-homebrew-libwebp")
+
+prepare() {
+    cd SDL2_image-$pkgver
+    patch -Np1 -i "${srcdir}/0001-cmake-without-the-shared-library-SDL2_image-SDL2_image-is-the-static-one.patch"
+}
+
+build() {
+    source "${TOOLCHAIN}"
+    cd SDL2_image-$pkgver
+
+    ./configure --prefix="${PREFIX}" --host=x86_64-pc-freebsd \
+		--enable-static --disable-shared
+    ${MAKE}
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd SDL2_image-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install
+}

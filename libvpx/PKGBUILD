@@ -1,0 +1,40 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-libvpx
+pkgver=1.17.0
+pkgrel=1
+pkgdesc='VP8 and VP9 codec'
+arch=('ps4' 'ps5')
+url=https://www.webmproject.org/
+license=(custom:BSD)
+options=(!strip !libtool staticlibs)
+source=("https://github.com/webmproject/libvpx/archive/v$pkgver/libvpx-$pkgver.tar.gz")
+sha256sums=('1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a')
+makedepends=("${CARCH}-homebrew-sdk" "${CARCH}-homebrew-libcxx" "${CARCH}-homebrew-openlibm")
+groups=("${CARCH}-homebrew-dev")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd libvpx-$pkgver
+
+    ./configure --prefix="${PREFIX}" --target=generic-gnu \
+		--enable-static --disable-shared \
+		--disable-install-docs --disable-install-srcs \
+		--disable-install-bins --disable-examples \
+		--disable-tools --disable-docs \
+		--disable-unit-tests \
+		--enable-postproc \
+		--enable-vp8 --enable-vp9 \
+		--enable-vp9-highbitdepth \
+		--enable-vp9-temporal-denoising \
+		--as=yasm
+    ${MAKE}
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd libvpx-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install
+}

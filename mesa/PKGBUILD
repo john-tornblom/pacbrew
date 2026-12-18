@@ -1,0 +1,126 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-mesa
+pkgver=26.2.0
+pkgrel=21
+pkgdesc='Open-source Vulkan, OpenGL and OpenGL ES drivers (RADV, zink)'
+url='https://www.mesa3d.org/'
+arch=('ps4' 'ps5')
+license=('MIT AND BSD-3-Clause AND SGI-B-2.0')
+options=(!strip !libtool staticlibs)
+groups=("${CARCH}-homebrew-dev")
+makedepends=("${CARCH}-homebrew-sdk" "${CARCH}-homebrew-libcxx" "${CARCH}-homebrew-openlibm"
+	     "${CARCH}-homebrew-zlib" "${CARCH}-homebrew-zstd")
+
+source=("https://mesa.freedesktop.org/archive/mesa-${pkgver}.tar.xz"
+	'0001-build-util-support-the-PS4-and-the-PS5.patch'
+	'0002-ac-aco-nir-poly-support-the-PS4-s-and-PS5-s-GPUs.patch'
+	'0003-radv-add-a-PS4-winsys.patch'
+	'0004-radv-add-a-PS5-winsys.patch'
+	'0005-radv-run-on-the-PS4-and-the-PS5.patch'
+	'0006-vulkan-wsi-VK_KHR_display-on-the-PS4-s-and-PS5-s-Vid.patch'
+	'0007-zink-support-VK_KHR_display-surfaces.patch'
+	'0008-egl-glapi-add-the-videoout-platform-and-a-libGL-with.patch')
+sha256sums=('efd4bb08cdb7c365a812cd4e6c9202ab55b2f22cdcd13c7d6c4f9647b799a4ef'
+	    '570ab2902d8fcd5ab0cb30589a183cbe10f4def8bee8b68f42108b460ac9a1c0'
+	    '0dc0dbbb6af3461478ae9f4f6439d87a986a2aceb3bc428db9dbc315908504a5'
+	    '894be2aef76216a0cd8eea1d638898ca77e06148953625f9551dec80b9297f91'
+	    '3b8d33ff32b078935c7e1532f538ee83f7711370392165c1f5a7c8e8832fd4bc'
+	    '001f0f7c9e391a874bfc66b83e973ae577b613bc68e9efeb0b8691cb1a6ab830'
+	    'f9641dbb3d260a2b014295d4c005d125746d3cd89b0e8f610086cec1a4c704d2'
+	    '89d94b9edbf2b9e148df5b4be4557833e59c41cc5cdd2b4cca14c0ff4598af94'
+	    '9665299cef1a1ff3d62d1fd730f15f895ea8e7f3f2dac219e7b3213c1e00a052')
+
+prepare() {
+    cd "${srcdir}/mesa-${pkgver}"
+
+    local p
+    for p in "${srcdir}"/[0-9][0-9][0-9][0-9]-*.patch; do
+	echo "Applying $(basename "$p")"
+	patch -Np1 -i "$p"
+    done
+}
+
+# Tools of Mesa's own that compile its OpenCL C shaders
+build_host_tools() {
+    meson setup builddir-host \
+	  -Dbuildtype=release \
+	  -Dmesa-clc=enabled \
+	  -Dinstall-mesa-clc=true \
+	  -Dgallium-drivers= \
+	  -Dvulkan-drivers= \
+	  -Dplatforms= \
+	  -Dglx=disabled \
+	  -Degl=disabled \
+	  -Dgbm=disabled \
+	  -Dopengl=false \
+	  -Dgles1=disabled \
+	  -Dgles2=disabled \
+	  -Dllvm=enabled \
+	  -Dvalgrind=disabled \
+	  -Dlibunwind=disabled \
+	  -Dzstd=disabled \
+	  -Dexpat=disabled \
+	  -Dxmlconfig=disabled \
+	  -Dbuild-tests=false
+
+    meson compile -C builddir-host \
+	  src/compiler/clc/mesa_clc \
+	  src/compiler/spirv/vtn_bindgen2
+
+    export PATH="$PWD/builddir-host/src/compiler/clc:$PATH"
+    export PATH="$PWD/builddir-host/src/compiler/spirv:$PATH"
+}
+
+build() {
+    cd mesa-${pkgver}
+
+    build_host_tools
+    source "${TOOLCHAIN}"
+
+    # RADV names its shader cache after this id
+    local build_id
+    build_id=$(cat <(echo "${pkgver}") "${srcdir}"/[0-9][0-9][0-9][0-9]-*.patch \
+		   | sha1sum | cut -d' ' -f1)
+
+    # Vulkan (RADV), and OpenGL (ES) on top of it (zink)
+    ${MESON} setup builddir \
+	     -Ddefault_library=shared \
+	     -Dbuildtype=debugoptimized \
+	     -Db_ndebug=true \
+	     -Dradv-build-id=${build_id} \
+	     -Dradv-winsys=${CARCH} \
+	     -Dvulkan-drivers=amd \
+	     -Dvulkan-layers= \
+	     -Dgallium-drivers=zink \
+	     -Dplatforms=videoout \
+	     -Degl-native-platform=videoout \
+	     -Dglvnd=disabled \
+	     -Degl=enabled \
+	     -Dopengl=true \
+	     -Dgles2=enabled \
+	     -Dgles1=disabled \
+	     -Dglx=disabled \
+	     -Dgbm=disabled \
+	     -Dllvm=disabled \
+	     -Dzlib=enabled \
+	     -Dzstd=enabled \
+	     -Dshader-cache=enabled \
+	     -Dshader-cache-max-size=256M \
+	     -Dvalgrind=disabled \
+	     -Dlibunwind=disabled \
+	     -Dexpat=disabled \
+	     -Dxmlconfig=disabled \
+	     -Dvideo-codecs= \
+	     -Dbuild-tests=false \
+	     -Dmesa-clc=system
+
+    ${MESON} compile -C builddir
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd mesa-${pkgver}
+
+    ${MESON} install -C builddir --destdir "${pkgdir}/${SYSROOT}"
+}

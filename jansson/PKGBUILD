@@ -1,0 +1,31 @@
+source ../platform.sh
+
+pkgname=${CARCH}-homebrew-jansson
+pkgver=2.15.1
+pkgrel=1
+pkgdesc='C library for encoding, decoding and manipulating JSON data'
+arch=('ps4' 'ps5')
+url='https://www.digip.org/jansson/'
+license=('MIT')
+source=("https://github.com/akheron/jansson/releases/download/v$pkgver/jansson-$pkgver.tar.gz")
+sha256sums=('0c7114dc0b2d22a670724a1f95922029d7077c19dbf79a584cb8084d2f267f2f')
+options=(!strip !libtool staticlibs)
+groups=("${CARCH}-homebrew-dev")
+makedepends=("${CARCH}-homebrew-sdk")
+
+build() {
+    source "${TOOLCHAIN}"
+    cd jansson-$pkgver
+
+    ./configure --prefix="${PREFIX}" --host=x86_64-pc-freebsd \
+		--enable-static --disable-shared
+    ${MAKE}
+}
+
+package() {
+    source "${TOOLCHAIN}"
+    cd jansson-$pkgver
+
+    export DESTDIR="${pkgdir}/${SYSROOT}"
+    ${MAKE} install
+}
